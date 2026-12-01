@@ -780,8 +780,13 @@ void main() {
             }
           }
         } catch (_) {
-          // Socket went away mid-conversation (teardown) — expected.
-        }
+  // Socket went away mid-conversation (teardown) — expected.
+} finally {
+  // The read loop ending means the peer closed the socket.
+  // On Windows, socket.done alone may not complete promptly
+  // for a graceful close, so the loop ending is the signal.
+  if (thisConn == 1) conn1Closed = true;
+}
       }).asFuture());
 
       final tap = MeshtasticMqttTap(
