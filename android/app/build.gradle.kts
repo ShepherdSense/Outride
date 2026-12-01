@@ -16,7 +16,7 @@ val keyProps = Properties().apply {
 
 android {
     namespace = "com.example.rf_sentry"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
