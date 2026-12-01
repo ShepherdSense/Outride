@@ -60,8 +60,8 @@ void main() {
   });
 
   group('shipped buildDate', () {
-    test('is 2026-11-28, the v0.31.0 cut date', () {
-      expect(buildDate, DateTime(2026, 11, 28));
+    test('is 2026-12-01, the v0.32.0 cut date', () {
+      expect(buildDate, DateTime(2026, 12, 1));
       expect(buildAgeWarningDays, 90);
     });
   });

@@ -242,6 +242,7 @@ class TilePackMeta {
     required this.fileName,
     required this.status,
     this.downloadedTiles = 0,
+    this.missingTiles = 0,
     this.bytesOnDisk = 0,
     this.error,
     DateTime? created,
@@ -262,13 +263,29 @@ class TilePackMeta {
   final String fileName;
   TilePackStatus status;
   int downloadedTiles;
+
+  /// Tiles the server confirmed do not exist (HTTP 404 / 410 —
+  /// pure-ocean tiles the USGS service never serves). They are
+  /// resolved work, not failures: a pack completes when every
+  /// expected tile is stored *or* confirmed missing, so a coastal
+  /// pack is never stuck at 96% re-requesting ocean tiles that
+  /// will never exist. Persisted in the index and in the pack
+  /// file's `missing_tiles` table.
+  int missingTiles;
   int bytesOnDisk;
   String? error;
   final DateTime created;
   final String? sha256;
 
-  double get progress =>
-      expectedTiles <= 0 ? 0 : downloadedTiles / expectedTiles;
+  /// Resolved work over total work: stored tiles plus tiles
+  /// confirmed missing (the server says they do not exist) over
+  /// expected tiles. A pack with no missing tiles is unchanged
+  /// from the old stored/expected ratio; a coastal pack reaches
+  /// 1.0 when its ocean tiles are confirmed missing instead of
+  /// stalling at ~96% forever.
+  double get progress => expectedTiles <= 0
+      ? 0
+      : (downloadedTiles + missingTiles) / expectedTiles;
 
   Map<String, Object?> toJson() => {
         'id': id,
@@ -285,6 +302,7 @@ class TilePackMeta {
         'fileName': fileName,
         'status': status.name,
         'downloadedTiles': downloadedTiles,
+        'missingTiles': missingTiles,
         'bytesOnDisk': bytesOnDisk,
         'error': error,
         'created': created.toIso8601String(),
@@ -315,6 +333,7 @@ class TilePackMeta {
       fileName: json['fileName'] as String? ?? '',
       status: statusFrom(json['status'] as String?),
       downloadedTiles: (json['downloadedTiles'] as num?)?.toInt() ?? 0,
+      missingTiles: (json['missingTiles'] as num?)?.toInt() ?? 0,
       bytesOnDisk: (json['bytesOnDisk'] as num?)?.toInt() ?? 0,
       error: json['error'] as String?,
       created: DateTime.tryParse(json['created'] as String? ?? ''),

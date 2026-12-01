@@ -48,4 +48,11 @@ class _WebTilePackDb implements TilePackDb {
 
   @override
   Future<Set<String>> existingTileKeys() async => {};
+
+  @override
+  Future<void> putMissingTiles(Set<TileCoord> coords) async =>
+      _unsupported();
+
+  @override
+  Future<Set<String>> missingTileKeys() async => {};
 }

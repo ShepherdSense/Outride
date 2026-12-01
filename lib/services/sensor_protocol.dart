@@ -24,6 +24,24 @@
 ///       "link":"ap:buffalo","wind_ms":1.8,"wind_gated":false,"t":..}
 ///      {"type":"sensor_obs","obs":"WIND","sensor":"anem_1",
 ///       "wind_ms":4.2,"gust_ms":6.1,"t":..}
+///      {"type":"sensor_obs","obs":"DETECT","sensor":"voxl2_starling",
+///       "label":"person","confidence":0.82,"bearing_deg":137.0,
+///       "bearing_rel_deg":12.5,"dist_m":null,
+///       "cam":"hires_small_color","t":..}
+///      {"type":"sensor_obs","obs":"POSE","sensor":"voxl2_starling",
+///       "x_m":12.4,"y_m":-3.1,"z_m":8.0,"heading_deg":137.0,
+///       "speed_mps":2.3,"quality":0.85,"state":"OK","t":..}
+///      {"type":"sensor_obs","obs":"VOXL_STATUS","sensor":"voxl2_starling",
+///       "cameras":["hires_small_color"],"tflite_running":true,
+///       "model":"yolov11n","sdk":"1.8.1","t":..}
+///
+/// 3. Registration — `sensor_announce` (not `sensor_obs`):
+///      {"type":"sensor_announce","kind":"voxl","sensor":"voxl2_starling",
+///       "model":"Starling 2 Max","cameras":["hires_small_color"],
+///       "sdk":"1.8.1","t":..}
+///    Handled by [GenericSensorDriver] before the `sensor_obs`
+///    dispatch; a malformed announce is dropped silently, never
+///    counted malformed, never thrown.
 ///
 /// The parser is LENIENT BY DESIGN: malformed lines are logged and
 /// skipped, never thrown. A chatty broken sensor must not take down
@@ -40,7 +58,14 @@
 /// - MOTION:  <sensor> [zone=<id>] [label=<text>]
 /// - WIND:    <sensor> <wind_ms> [gust_ms]
 /// - CSI:     UDP JSON only (see [CsiObservation])
+/// - DETECT:  UDP JSON only for the full shape (see §5.1 of
+///   voxl_integration_spec.md); UART form `DETECT <sensor> <label>
+///   <confidence> [bearing_deg] [dist_m]` (bearing_rel_deg / cam
+///   are UDP-only). POSE / VOXL_STATUS: UDP JSON only (like CSI/WIND).
+/// - sensor_announce: UDP JSON only (see [VoxlAnnounceObservation])
 library;
+
+import 'dart:math' as math;
 
 import '../models/sensor_observation.dart';
 
@@ -65,6 +90,20 @@ class CsiParseResult {
 class WindParseResult {
   const WindParseResult(this.observation, this.warning);
   final WindObservation? observation;
+  final String? warning;
+}
+
+/// Result of parsing one VOXL POSE wire message.
+class VoxlPoseParseResult {
+  const VoxlPoseParseResult(this.observation, this.warning);
+  final VoxlPoseObservation? observation;
+  final String? warning;
+}
+
+/// Result of parsing one VOXL_STATUS wire message.
+class VoxlStatusParseResult {
+  const VoxlStatusParseResult(this.observation, this.warning);
+  final VoxlStatusObservation? observation;
   final String? warning;
 }
 
@@ -181,6 +220,174 @@ class WindObservation {
 
   /// Suzuki's gate: motion claims suppressed at/above 3.5 m/s.
   bool get exceedsGate => windMs >= 3.5;
+}
+
+/// VIO state from `vio_data_t.state` (voxl-open-vins-server).
+enum VoxlVioState {
+  /// VIO tracking normally; the pose may feed corroboration geometry
+  /// (with quality ≥ 0.5 — see [VoxlPoseObservation.isUsable]).
+  ok,
+
+  /// Still initializing; a pose may be present but is never usable.
+  initializing,
+
+  /// VIO failed (or the state string was unknown/missing — fail-safe
+  /// to failed, never usable). Stored as "VIO failed" status.
+  failed,
+}
+
+/// VOXL VIO pose observation (voxl_integration_spec.md §5.2).
+///
+/// The drone's own position in the VIO LOCAL frame (meters relative
+/// to the VIO origin / takeoff, FRD: x forward, y right, z down).
+/// This is NOT GPS: the app must NEVER present these coordinates as
+/// latitude/longitude or plot them on the map as a GPS fix. POSE is
+/// the sensor's position, not a track — it updates where the VOXL
+/// node is so DETECT bearings can be resolved against tracks; it
+/// never creates a track by itself.
+class VoxlPoseObservation {
+  const VoxlPoseObservation({
+    required this.sensorId,
+    required this.timestamp,
+    required this.xM,
+    required this.yM,
+    required this.zM,
+    this.headingDeg,
+    this.speedMps,
+    this.quality = 0.0,
+    this.state = VoxlVioState.failed,
+    this.sensorLat,
+    this.sensorLon,
+  });
+
+  final String sensorId;
+  final DateTime timestamp;
+
+  /// VIO local-frame position, meters (FRD: x forward, y right,
+  /// z down). Required, finite.
+  final double xM;
+  final double yM;
+  final double zM;
+
+  /// Drone heading clockwise from north, when known (VIO yaw +
+  /// takeoff alignment, or PX4 heading). Null when unknown — never
+  /// zero-filled.
+  final double? headingDeg;
+
+  /// |velocity| from `vel_imu_wrt_vio`, m/s (opt, >= 0).
+  final double? speedMps;
+
+  /// `vio_data_t.quality`, 0..1. Defaults 0.0 (fail-safe: a pose
+  /// with no quality is never usable).
+  final double quality;
+
+  /// VIO state; unknown/missing wire values parse to failed.
+  final VoxlVioState state;
+
+  /// GPS position of the DRONE, when the bridge knows it. Null in
+  /// v1 — the VIO local frame is NEVER smuggled into lat/lon.
+  final double? sensorLat;
+  final double? sensorLon;
+
+  /// Staleness horizon: 30 s (same as CSI/ENERGY cadence).
+  static const Duration stalenessHorizon = Duration(seconds: 30);
+
+  bool get isStale =>
+      DateTime.now().difference(timestamp) > stalenessHorizon;
+
+  bool isStaleAt(DateTime now) =>
+      now.difference(timestamp) > stalenessHorizon;
+
+  /// Usable for corroboration geometry: state OK and quality ≥ 0.5.
+  /// Usability is decided by the CONSUMER, not the parser — a pose
+  /// with state != OK or quality < 0.5 is still a valid parse
+  /// (shown as DEGRADED / FAILED, never used for geometry).
+  bool get isUsable => state == VoxlVioState.ok && quality >= 0.5;
+
+  /// Field-local (x east, y north) offset of the drone from the VIO
+  /// origin, rotating the FRD pose by [headingDeg] (clockwise from
+  /// north). The caller anchors the VIO origin in the field frame;
+  /// this model stays projection-free (see AppState
+  /// `_voxlDetectGeometry` for the v1 anchor assumption).
+  ({double x, double y}) fieldOffsetMeters(double headingDeg) {
+    final hr = headingDeg * math.pi / 180.0;
+    final sinH = math.sin(hr);
+    final cosH = math.cos(hr);
+    return (
+      x: xM * sinH + yM * cosH,
+      y: xM * cosH - yM * sinH,
+    );
+  }
+}
+
+/// VOXL bridge status observation (voxl_integration_spec.md §5.3).
+///
+/// Heartbeat from the bridge every 30 s + on start: which cameras
+/// feed detection, whether `voxl-tflite-server` is running, which
+/// model and SDK version. Also what keeps the card out of "stale":
+/// a node that announced but sends nothing for > 30 s reads Standby.
+class VoxlStatusObservation {
+  const VoxlStatusObservation({
+    required this.sensorId,
+    required this.timestamp,
+    this.cameras = const [],
+    this.tfliteRunning = false,
+    this.model,
+    this.sdk,
+  });
+
+  final String sensorId;
+  final DateTime timestamp;
+
+  /// Camera pipe names feeding detection (from bridge config).
+  final List<String> cameras;
+
+  /// Whether `voxl-tflite-server` is running.
+  final bool tfliteRunning;
+
+  /// Model file / architecture in use.
+  final String? model;
+
+  /// VOXL SDK version.
+  final String? sdk;
+
+  /// Staleness horizon: 60 s (30 s cadence + margin).
+  static const Duration stalenessHorizon = Duration(seconds: 60);
+
+  bool get isStale =>
+      DateTime.now().difference(timestamp) > stalenessHorizon;
+
+  bool isStaleAt(DateTime now) =>
+      now.difference(timestamp) > stalenessHorizon;
+}
+
+/// VOXL node registration (voxl_integration_spec.md §5.4).
+///
+/// Sent by the bridge on start and every 30 s to UDP 49160
+/// (default: subnet broadcast). Registration, not a measurement:
+/// on first announce the app registers the node with no operator
+/// action; the card appears and reads Standby until DETECT / POSE /
+/// STATUS traffic arrives fresh.
+class VoxlAnnounceObservation {
+  const VoxlAnnounceObservation({
+    required this.sensorId,
+    required this.timestamp,
+    this.model,
+    this.cameras = const [],
+    this.sdk,
+  });
+
+  final String sensorId;
+  final DateTime timestamp;
+
+  /// Airframe / board model (e.g. `Starling 2 Max`).
+  final String? model;
+
+  /// Camera pipe names feeding detection.
+  final List<String> cameras;
+
+  /// VOXL SDK version.
+  final String? sdk;
 }
 
 class SensorProtocol {
@@ -320,6 +527,34 @@ class SensorProtocol {
           timestamp: now,
           zone: zone,
           zoneLabel: label,
+        );
+      case 'DETECT':
+        // DETECT <sensor> <label> <confidence> [bearing_deg] [dist_m]
+        // (bearing_rel_deg / cam are UDP-only — a UART round-trip
+        // drops them; the UDP JSON form is canonical and lossless.)
+        if (parts.length < 4) return null;
+        final label = _label(parts[2]);
+        if (label.isEmpty) return null;
+        final conf = _finite(parts[3]);
+        if (conf == null) return null;
+        double? b;
+        double? d;
+        if (parts.length >= 5) {
+          b = _finite(parts[4]);
+          if (b == null) return null;
+        }
+        if (parts.length >= 6) {
+          d = _finite(parts[5]);
+          if (d == null || d <= 0 || d > 100000) return null;
+        }
+        return SensorObservation(
+          type: SensorObsType.detect,
+          sensorId: id,
+          timestamp: now,
+          detectLabel: label,
+          confidence: conf.clamp(0.0, 1.0).toDouble(),
+          bearingDeg: b == null ? null : b % 360,
+          distanceM: d,
         );
       case 'WIND':
         // WIND has its own typed model (not a SensorObservation); the
@@ -466,6 +701,35 @@ class SensorProtocol {
                   ? '${j['zone_label']}'
                   : null,
         );
+      case 'DETECT':
+        // VOXL object detection (voxl_integration_spec.md §5.1).
+        // label non-empty, confidence finite (required — a detection
+        // without one is dropped), bearings finite when present,
+        // dist_m finite > 0 when present (null in v1).
+        final rawLabel = j['label'];
+        final detectLabel = rawLabel is String ? _label(rawLabel) : '';
+        if (detectLabel.isEmpty) return null;
+        final conf = fin('confidence');
+        if (conf == null) return null;
+        final b = fin('bearing_deg');
+        final br = fin('bearing_rel_deg');
+        final d = fin('dist_m');
+        if (d != null && (d <= 0 || d > 100000)) return null;
+        final cam = j['cam'];
+        return SensorObservation(
+          type: SensorObsType.detect,
+          sensorId: id,
+          timestamp: ts,
+          sensorLat: lat,
+          sensorLon: lon,
+          detectLabel: detectLabel,
+          confidence: conf.clamp(0.0, 1.0).toDouble(),
+          bearingDeg: b == null ? null : b % 360,
+          bearingRelDeg: br?.clamp(-180.0, 180.0).toDouble(),
+          distanceM: d,
+          detectCam:
+              cam is String && cam.isNotEmpty ? _label(cam) : null,
+        );
       default:
         return null;
     }
@@ -501,6 +765,15 @@ class SensorProtocol {
       case SensorObsType.motion:
         if (o.zone != null) j['zone'] = o.zone;
         if (o.zoneLabel != null) j['zone_label'] = o.zoneLabel;
+      case SensorObsType.detect:
+        if (o.detectLabel != null) j['label'] = o.detectLabel;
+        j['confidence'] = o.confidence;
+        if (o.bearingDeg != null) j['bearing_deg'] = o.bearingDeg;
+        if (o.bearingRelDeg != null) {
+          j['bearing_rel_deg'] = o.bearingRelDeg;
+        }
+        if (o.distanceM != null) j['dist_m'] = o.distanceM;
+        if (o.detectCam != null) j['cam'] = o.detectCam;
     }
     return j;
   }
@@ -531,13 +804,24 @@ class SensorProtocol {
         if (o.zone != null) s += ' zone=${o.zone}';
         if (o.zoneLabel != null) s += ' label=${o.zoneLabel}';
         return s;
+      case SensorObsType.detect:
+        // Positional form: dist_m is emitted only when bearing_deg
+        // is also present, or the line would misparse (the UDP JSON
+        // form is canonical and lossless).
+        var s = 'DETECT ${o.sensorId} ${o.detectLabel ?? ''} '
+            '${o.confidence.toStringAsFixed(2)}';
+        if (o.bearingDeg != null) {
+          s += ' ${_n(o.bearingDeg)}';
+          if (o.distanceM != null) s += ' ${_n(o.distanceM)}';
+        }
+        return s;
     }
   }
 
   /// True for `obs` verbs this app understands (sensor bus + CSI +
-  /// WIND). Unknown verbs are SKIPPED per the §1c parser contract — a
-  /// future sensor must not break today's app, and an unknown verb is
-  /// not a malformed message.
+  /// WIND + VOXL DETECT/POSE/VOXL_STATUS). Unknown verbs are SKIPPED
+  /// per the §1c parser contract — a future sensor must not break
+  /// today's app, and an unknown verb is not a malformed message.
   static bool isKnownVerb(String obs) {
     switch (obs.toUpperCase()) {
       case 'RANGE':
@@ -548,6 +832,9 @@ class SensorProtocol {
       case 'MOTION':
       case 'CSI':
       case 'WIND':
+      case 'DETECT':
+      case 'POSE':
+      case 'VOXL_STATUS':
         return true;
       default:
         return false;
@@ -699,6 +986,202 @@ class SensorProtocol {
     } catch (e) {
       return WindParseResult(null, 'unparseable WIND line ($e)');
     }
+  }
+
+  /// Parse one UDP JSON VOXL POSE observation. Never throws.
+  ///
+  ///   {"type":"sensor_obs","obs":"POSE","sensor":"voxl2_starling",
+  ///    "x_m":12.4,"y_m":-3.1,"z_m":8.0,"heading_deg":137.0,
+  ///    "speed_mps":2.3,"quality":0.85,"state":"OK","t":..}
+  ///
+  /// x/y/z are REQUIRED and finite. `quality` defaults 0.0 when
+  /// missing (fail-safe: never usable) and `state` defaults FAILED
+  /// when unknown/missing — a pose with state != OK or quality <
+  /// 0.5 is still a VALID parse; usability is decided by the
+  /// consumer, not the parser.
+  static VoxlPoseParseResult parseVoxlPoseUdpJson(Map<String, dynamic> j,
+      {DateTime? receivedAt}) {
+    final now = receivedAt ?? DateTime.now();
+    try {
+      return VoxlPoseParseResult(_parseVoxlPoseInner(j, now), null);
+    } catch (e) {
+      return VoxlPoseParseResult(
+          null, 'unparseable POSE sensor_obs JSON ($e)');
+    }
+  }
+
+  static VoxlPoseObservation? _parseVoxlPoseInner(
+      Map<String, dynamic> j, DateTime now) {
+    if ('${j['type']}' != 'sensor_obs') return null;
+    if ('${j['obs']}'.toUpperCase() != 'POSE') return null;
+    final id = _id('${j['sensor'] ?? ''}');
+    if (id.isEmpty) return null;
+    double? fin(String k) {
+      final v = j[k];
+      return v is num && v.isFinite ? v.toDouble() : null;
+    }
+
+    final x = fin('x_m');
+    final y = fin('y_m');
+    final z = fin('z_m');
+    if (x == null || y == null || z == null) return null;
+    final h = fin('heading_deg');
+    final speed = fin('speed_mps');
+    final q = fin('quality');
+    final stateRaw = '${j['state'] ?? ''}'.toUpperCase();
+    final state = switch (stateRaw) {
+      'OK' => VoxlVioState.ok,
+      'INITIALIZING' => VoxlVioState.initializing,
+      // Unknown/missing state: fail-safe to failed (never usable).
+      _ => VoxlVioState.failed,
+    };
+    final ll = _parseLatLon(j);
+    return VoxlPoseObservation(
+      sensorId: id,
+      timestamp: _parseTs(j, now),
+      xM: x,
+      yM: y,
+      zM: z,
+      headingDeg: h == null ? null : h % 360,
+      speedMps: speed != null && speed >= 0 ? speed : null,
+      quality: q == null ? 0.0 : q.clamp(0.0, 1.0).toDouble(),
+      state: state,
+      sensorLat: ll.$1,
+      sensorLon: ll.$2,
+    );
+  }
+
+  /// Parse one UDP JSON VOXL_STATUS observation. Never throws.
+  ///
+  ///   {"type":"sensor_obs","obs":"VOXL_STATUS","sensor":"voxl2_starling",
+  ///    "cameras":["hires_small_color"],"tflite_running":true,
+  ///    "model":"yolov11n","sdk":"1.8.1","t":..}
+  ///
+  /// Only the sensor id is required; everything else defaults
+  /// fail-safe (no cameras, tflite not running, no model/sdk).
+  static VoxlStatusParseResult parseVoxlStatusUdpJson(
+      Map<String, dynamic> j,
+      {DateTime? receivedAt}) {
+    final now = receivedAt ?? DateTime.now();
+    try {
+      return VoxlStatusParseResult(_parseVoxlStatusInner(j, now), null);
+    } catch (e) {
+      return VoxlStatusParseResult(
+          null, 'unparseable VOXL_STATUS sensor_obs JSON ($e)');
+    }
+  }
+
+  static VoxlStatusObservation? _parseVoxlStatusInner(
+      Map<String, dynamic> j, DateTime now) {
+    if ('${j['type']}' != 'sensor_obs') return null;
+    if ('${j['obs']}'.toUpperCase() != 'VOXL_STATUS') return null;
+    final id = _id('${j['sensor'] ?? ''}');
+    if (id.isEmpty) return null;
+    final cams = <String>[];
+    final rawCams = j['cameras'];
+    if (rawCams is List) {
+      for (final c in rawCams) {
+        if (c is String) {
+          final s = _label(c);
+          if (s.isNotEmpty) cams.add(s);
+        }
+      }
+    }
+    final running = j['tflite_running'];
+    final model = j['model'];
+    final sdk = j['sdk'];
+    return VoxlStatusObservation(
+      sensorId: id,
+      timestamp: _parseTs(j, now),
+      cameras: cams,
+      tfliteRunning: running is bool ? running : false,
+      model: model is String && model.trim().isNotEmpty
+          ? _label(model)
+          : null,
+      sdk: sdk is String && sdk.trim().isNotEmpty ? _label(sdk) : null,
+    );
+  }
+
+  /// Parse one `sensor_announce` registration datagram. Never throws.
+  ///
+  ///   {"type":"sensor_announce","kind":"voxl","sensor":"voxl2_starling",
+  ///    "model":"Starling 2 Max","cameras":["hires_small_color"],
+  ///    "sdk":"1.8.1","t":..}
+  ///
+  /// Returns null for anything that is not a well-formed VOXL
+  /// announce — the caller drops it silently, never counts it
+  /// malformed. Other `kind` values are ignored (future sensors
+  /// announce the same way).
+  static VoxlAnnounceObservation? parseVoxlAnnounceJson(
+      Map<String, dynamic> j,
+      {DateTime? receivedAt}) {
+    final now = receivedAt ?? DateTime.now();
+    try {
+      return _parseVoxlAnnounceInner(j, now);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static VoxlAnnounceObservation? _parseVoxlAnnounceInner(
+      Map<String, dynamic> j, DateTime now) {
+    if ('${j['type']}' != 'sensor_announce') return null;
+    if ('${j['kind'] ?? ''}'.toLowerCase() != 'voxl') return null;
+    final id = _id('${j['sensor'] ?? ''}');
+    if (id.isEmpty) return null;
+    final cams = <String>[];
+    final rawCams = j['cameras'];
+    if (rawCams is List) {
+      for (final c in rawCams) {
+        if (c is String) {
+          final s = _label(c);
+          if (s.isNotEmpty) cams.add(s);
+        }
+      }
+    }
+    final model = j['model'];
+    final sdk = j['sdk'];
+    return VoxlAnnounceObservation(
+      sensorId: id,
+      timestamp: _parseTs(j, now),
+      model: model is String && model.trim().isNotEmpty
+          ? _label(model)
+          : null,
+      cameras: cams,
+      sdk: sdk is String && sdk.trim().isNotEmpty ? _label(sdk) : null,
+    );
+  }
+
+  /// Shared `t` handling (unix seconds; receive time when absent or
+  /// insane). Same rule as the per-verb parsers above.
+  static DateTime _parseTs(Map<String, dynamic> j, DateTime now) {
+    final t = j['t'];
+    if (t is num && t.isFinite && t > 946684800 && t < 4102444800) {
+      return DateTime.fromMillisecondsSinceEpoch((t * 1000).round(),
+          isUtc: true);
+    }
+    return now;
+  }
+
+  /// Shared lat/lon handling (sensor position; `0,0` rejected).
+  static (double?, double?) _parseLatLon(Map<String, dynamic> j) {
+    final la = j['lat'];
+    final lo = j['lon'];
+    if (la is num && lo is num && la.isFinite && lo.isFinite) {
+      if (la.abs() <= 90 && lo.abs() <= 180 && (la != 0 || lo != 0)) {
+        return (la.toDouble(), lo.toDouble());
+      }
+    }
+    return (null, null);
+  }
+
+  /// Sanitize a model label / camera / model name: trimmed, control
+  /// characters stripped, max 48 chars. A label is a label, never an
+  /// identity claim — but it still must not carry control bytes.
+  static String _label(String s) {
+    final t = s.trim().replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '');
+    if (t.length > 48) return t.substring(0, 48);
+    return t;
   }
 
   static String _id(String s) {

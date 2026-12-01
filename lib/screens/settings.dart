@@ -743,7 +743,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       children: [
         // EXPERIMENTAL BUILD — UNTESTED (branch-only, non-dismissible,
         // always at the top, never gated by the Experimental sensors
-        // toggle below). The live release is v0.31.0.
+        // toggle below). v0.32.0 is the version under development,
+        // not the live release.
         if (kIsExperimentalBuild) ...[
           Container(
             padding: const EdgeInsets.all(14),

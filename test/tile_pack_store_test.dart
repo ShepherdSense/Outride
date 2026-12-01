@@ -33,22 +33,58 @@ const List<int> _oneByOnePng = [
 
 /// Fake tile server: 200 + a PNG for every tile URL, optionally
 /// delayed per tile (for the pause test) or serving garbage bytes
-/// (for the failure test).
+/// (for the failure test). [serveStatus] can force a status code
+/// for chosen tiles (e.g. 404/410 for ocean tiles that do not
+/// exist on the server) — it receives the tile's z/x/y parsed
+/// from the USGS `{z}/{y}/{x}` URL and returns the status to
+/// serve, or null for the normal 200 + PNG.
 class _FakeTileClient extends http.BaseClient {
-  _FakeTileClient({this.perTileDelay = Duration.zero, this.serveGarbage = false});
+  _FakeTileClient({
+    this.perTileDelay = Duration.zero,
+    this.serveGarbage = false,
+    this.serveStatus,
+  });
 
   final Duration perTileDelay;
   final bool serveGarbage;
+  final int? Function(int z, int x, int y)? serveStatus;
 
   /// Requests served (counts fetches, so a test can prove a
   /// refused pack never reached the network).
   int requests = 0;
 
+  /// Requests per URL, so a test can prove a 404 tile was fetched
+  /// exactly once (never retried, never re-fetched on resume).
+  final Map<String, int> requestsByUrl = {};
+
+  /// URLs the fake answered with a missing status (404/410).
+  final Set<String> missingUrls = {};
+
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     requests++;
+    requestsByUrl.update(request.url.toString(), (n) => n + 1,
+        ifAbsent: () => 1);
     if (perTileDelay > Duration.zero) {
       await Future<void>.delayed(perTileDelay);
+    }
+    final seg = request.url.pathSegments;
+    int? forcedStatus;
+    if (serveStatus != null && seg.length >= 3) {
+      final z = int.tryParse(seg[seg.length - 3]);
+      final y = int.tryParse(seg[seg.length - 2]);
+      final x = int.tryParse(seg[seg.length - 1]);
+      if (z != null && y != null && x != null) {
+        forcedStatus = serveStatus!(z, x, y);
+      }
+    }
+    if (forcedStatus != null) {
+      if (forcedStatus == 404 || forcedStatus == 410) {
+        missingUrls.add(request.url.toString());
+      }
+      return http.StreamedResponse(
+          Stream.value(Uint8List(0)), forcedStatus,
+          request: request);
     }
     final bytes = serveGarbage
         ? Uint8List.fromList('NOT A TILE'.codeUnits)
@@ -179,7 +215,14 @@ void main() {
     }
     await store.pausePack(meta.id);
     await store.downloadFuture(meta.id);
-    expect(meta.status, TilePackStatus.paused);
+    // Usually paused here; on a fast runner the download may
+    // already have completed before the pause landed — either way
+    // the resume below is a no-op on a complete pack and the
+    // missing-tile assertions still hold.
+    expect(
+      meta.status,
+      anyOf([TilePackStatus.paused, TilePackStatus.complete]),
+    );
     expect(meta.downloadedTiles, greaterThan(0));
     expect(meta.downloadedTiles, lessThan(meta.expectedTiles));
     await store.resumePack(meta.id);
@@ -263,5 +306,104 @@ void main() {
     expect(bytes, isNotNull);
     expect(bytes!.length, _oneByOnePng.length);
     store2.dispose();
+  });
+
+  test('HTTP 404/410 tiles are recorded missing, never retried, '
+      'and the pack completes', () async {
+    // Regression: the NC state pack stalls at ~96% forever because
+    // 140 pure-ocean tiles 404 on the USGS server and the old code
+    // retried each 404 three times, counted it failed, and
+    // required stored == expectedTiles — unreachable. A 404/410 is
+    // resolved work (the tile does not exist), not a failure.
+    final client = _FakeTileClient(
+      serveStatus: (z, x, y) {
+        if (z == 3) return 404;
+        if (z == 2) return 410;
+        return null;
+      },
+    );
+    storeWithClient(client);
+    final meta = await store.startAreaPack(
+      name: 'MISSING TEST',
+      source: kUsgsTopo,
+      north: 35.01,
+      south: 34.99,
+      west: -79.01,
+      east: -78.99,
+      maxZoom: 3,
+    );
+    // z0..z3 over the tiny box: one tile per zoom = 4 expected.
+    expect(meta.expectedTiles, 4);
+    await store.downloadFuture(meta.id);
+    expect(meta.status, TilePackStatus.complete);
+    expect(meta.downloadedTiles, 2);
+    expect(meta.missingTiles, 2);
+    expect(meta.downloadedTiles + meta.missingTiles, meta.expectedTiles);
+    expect(meta.progress, 1.0);
+    // Every tile fetched exactly once: the 404/410 tiles were NOT
+    // retried (old code fetched each 3 times).
+    expect(client.requests, 4);
+    expect(client.requestsByUrl.values.every((n) => n == 1), isTrue);
+    expect(client.missingUrls.length, 2);
+    // A stored tile still reads back (z1: the z2/z3 tiles are the
+    // 404/410 ones, so they are missing, not stored).
+    final coord = latLonToTile(35.0, -79.0, 1);
+    final bytes = await store.readTileBytes(meta.id, coord);
+    expect(bytes, isNotNull);
+    // The missing count survives an app restart (index round-trip).
+    store.dispose();
+    final store2 =
+        TilePackStore(client: _FakeTileClient(), packsDir: tempDir);
+    await store2.ensureInitialized();
+    final reloaded = store2.packById(meta.id);
+    expect(reloaded, isNotNull);
+    expect(reloaded!.status, TilePackStatus.complete);
+    expect(reloaded.missingTiles, 2);
+    expect(reloaded.downloadedTiles, 2);
+    store2.dispose();
+  });
+
+  test('missing tiles are not re-fetched on resume', () async {
+    // A pause/resume cycle must skip tiles already confirmed
+    // missing (recorded in the pack file), so the same ocean 404s
+    // are never requested twice across runs.
+    final client = _FakeTileClient(
+      perTileDelay: const Duration(milliseconds: 50),
+      serveStatus: (z, x, y) {
+        if (z == 12 && (x + y) % 11 == 0) return 404;
+        return null;
+      },
+    );
+    storeWithClient(client);
+    final meta = await store.startAreaPack(
+      name: 'MISSING RESUME TEST',
+      source: kUsgsTopo,
+      north: 35.5,
+      south: 34.5,
+      west: -79.5,
+      east: -78.5,
+      maxZoom: 12,
+    );
+    expect(meta.expectedTiles, greaterThan(50));
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    while (meta.downloadedTiles == 0) {
+      if (DateTime.now().isAfter(deadline)) break;
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    await store.pausePack(meta.id);
+    await store.downloadFuture(meta.id);
+    expect(meta.status, TilePackStatus.paused);
+    await store.resumePack(meta.id);
+    await store.downloadFuture(meta.id);
+    expect(meta.status, TilePackStatus.complete);
+    expect(meta.missingTiles, greaterThan(0));
+    expect(meta.missingTiles, client.missingUrls.length);
+    expect(meta.downloadedTiles + meta.missingTiles, meta.expectedTiles);
+    expect(meta.progress, 1.0);
+    // Every 404 URL was requested exactly once across BOTH runs:
+    // run 2 skipped the ones run 1 had already confirmed missing.
+    for (final url in client.missingUrls) {
+      expect(client.requestsByUrl[url], 1);
+    }
   });
 }

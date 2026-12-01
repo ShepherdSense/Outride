@@ -196,14 +196,17 @@ class _OfflineMapsScreenState extends State<OfflineMapsScreen> {
   }
 
   Widget _packRow(TilePackMeta pack) {
+    final missingNote = pack.missingTiles > 0
+        ? ' · ${pack.missingTiles} UNAVAILABLE'
+        : '';
     final statusText = switch (pack.status) {
       TilePackStatus.downloading =>
         'DOWNLOADING — ${pack.downloadedTiles} / ${pack.expectedTiles} TILES '
-            '(${(pack.progress * 100).toStringAsFixed(0)}%)',
+            '(${(pack.progress * 100).toStringAsFixed(0)}%)$missingNote',
       TilePackStatus.paused =>
-        'PAUSED — ${pack.downloadedTiles} / ${pack.expectedTiles} TILES',
+        'PAUSED — ${pack.downloadedTiles} / ${pack.expectedTiles} TILES$missingNote',
       TilePackStatus.complete =>
-        '${pack.expectedTiles} TILES · ${formatBytes(pack.bytesOnDisk)}',
+        '${pack.downloadedTiles} / ${pack.expectedTiles} TILES$missingNote · ${formatBytes(pack.bytesOnDisk)}',
       TilePackStatus.error => pack.error ?? 'DOWNLOAD FAILED',
     };
     final statusColor = switch (pack.status) {
@@ -407,12 +410,14 @@ class _OfflineMapsScreenState extends State<OfflineMapsScreen> {
   }
 
   String _packStatusLine(TilePackMeta pack) {
+    final missingNote =
+        pack.missingTiles > 0 ? ' · ${pack.missingTiles} UNAVAILABLE' : '';
     return switch (pack.status) {
       TilePackStatus.complete =>
-        'DOWNLOADED · ${formatBytes(pack.bytesOnDisk)}',
+        'DOWNLOADED · ${formatBytes(pack.bytesOnDisk)}$missingNote',
       TilePackStatus.downloading =>
-        'DOWNLOADING ${(pack.progress * 100).toStringAsFixed(0)}%',
-      TilePackStatus.paused => 'PAUSED',
+        'DOWNLOADING ${(pack.progress * 100).toStringAsFixed(0)}%$missingNote',
+      TilePackStatus.paused => 'PAUSED$missingNote',
       TilePackStatus.error => 'ERROR — TAP RESUME TO RETRY',
     };
   }

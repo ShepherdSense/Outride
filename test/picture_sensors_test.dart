@@ -268,7 +268,7 @@ void main() {
   });
 
   group('SensorsScreen grid (v0.30.1)', () {
-    testWidgets('OFF by default: 6 of 10 shown, no EXPERIMENTAL tags',
+    testWidgets('OFF by default: 6 of 11 shown, no EXPERIMENTAL tags',
         (tester) async {
       tester.view.physicalSize = const Size(360, 1800);
       tester.view.devicePixelRatio = 1.0;
@@ -294,7 +294,8 @@ void main() {
       expect(find.text('mmWave Radar'), findsNothing);
       expect(find.text('Microphone Array'), findsNothing);
       expect(find.text('Spectrum'), findsNothing);
-      expect(find.textContaining('6 of 10 shown'), findsOneWidget);
+      expect(find.text('VOXL / Modal AI'), findsNothing);
+      expect(find.textContaining('6 of 11 shown'), findsOneWidget);
       expect(find.text('0 of 6 active'), findsOneWidget);
       expect(find.text('EXPERIMENTAL'), findsNothing);
       expect(find.text('Scan for new sensors'), findsOneWidget);
@@ -302,7 +303,7 @@ void main() {
     });
 
     testWidgets(
-        'ON: all 10 cards with EXPERIMENTAL tags x4, Fetch copy exact',
+        'ON: all 11 cards with EXPERIMENTAL tags x5, Fetch copy exact',
         (tester) async {
       tester.view.physicalSize = const Size(360, 1800);
       tester.view.devicePixelRatio = 1.0;
@@ -324,9 +325,10 @@ void main() {
       expect(find.text('mmWave Radar'), findsOneWidget);
       expect(find.text('Microphone Array'), findsOneWidget);
       expect(find.text('Spectrum'), findsOneWidget);
-      expect(find.text('EXPERIMENTAL'), findsNWidgets(4));
-      expect(find.textContaining('10 of 10 shown'), findsOneWidget);
-      expect(find.text('0 of 10 active'), findsOneWidget);
+      expect(find.text('VOXL / Modal AI'), findsOneWidget);
+      expect(find.text('EXPERIMENTAL'), findsNWidgets(5));
+      expect(find.textContaining('11 of 11 shown'), findsOneWidget);
+      expect(find.text('0 of 11 active'), findsOneWidget);
       // Jeremy's exact words for the Fetch Ball card.
       expect(
           find.text('Thrown sensor for extended object / human detection'),

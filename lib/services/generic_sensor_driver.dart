@@ -24,6 +24,15 @@
 /// re-detected by Outride's tripwire — threshold and classification
 /// are Outride's, the measurement is the sensor's. PIR-class binary
 /// sensors are crude presence hints, not identification.
+///
+/// VOXL / Modal AI (voxl_integration_spec.md): the same listener
+/// also takes `{"type":"sensor_announce","kind":"voxl",...}`
+/// registration datagrams (handled BEFORE the `sensor_obs` dispatch;
+/// a malformed announce is dropped silently) and the DETECT / POSE /
+/// VOXL_STATUS verbs. POSE/STATUS are per-sensor latest-state maps
+/// (same shape as CSI/WIND); DETECT flows into the observation
+/// store like any observation. Perception data in, nothing out to
+/// the aircraft.
 library;
 
 import 'dart:convert';
@@ -65,6 +74,23 @@ class GenericSensorDriver extends RadioDriver {
 
   /// sensorId → latest wind observation.
   final Map<String, WindObservation> _wind = {};
+
+  // ---- VOXL / Modal AI perception feed (voxl_integration_spec.md) ----
+  //
+  // Read-only perception data from a VOXL board's bridge: object
+  // detections (DETECT, in the observation store), VIO pose (POSE)
+  // and bridge status (VOXL_STATUS) as per-sensor latest-state maps
+  // — same shape as _csi / _wind. Node registration arrives as
+  // `sensor_announce` datagrams (kind "voxl").
+
+  /// sensorId → latest VOXL VIO pose.
+  final Map<String, VoxlPoseObservation> _voxlPose = {};
+
+  /// sensorId → latest VOXL bridge status heartbeat.
+  final Map<String, VoxlStatusObservation> _voxlStatus = {};
+
+  /// sensorId → latest VOXL node announcement (registration).
+  final Map<String, VoxlAnnounceObservation> _voxlAnnounces = {};
 
   /// sensorId → last evaluated CSI gate state (for flip events).
   final Map<String, bool> _csiGateState = {};
@@ -180,9 +206,22 @@ class GenericSensorDriver extends RadioDriver {
     } catch (_) {
       return; // not JSON / not ours; other drivers' traffic passes by
     }
+    // Plug-and-play registration (voxl_integration_spec.md §5.4):
+    // a `sensor_announce` is handled BEFORE the `sensor_obs`
+    // dispatch. Other kinds are ignored (future sensors announce
+    // the same way). A malformed announce is dropped silently —
+    // never counted malformed, never thrown.
+    if ('${j['type']}' == 'sensor_announce') {
+      final a = SensorProtocol.parseVoxlAnnounceJson(j);
+      if (a != null) {
+        _voxlAnnounces[a.sensorId] = a;
+        _capVoxlMaps();
+      }
+      return;
+    }
     // Typed dispatch: the `obs` string is resolved ONCE inside
     // SensorEvent.parseEvent; the when() below is exhaustive over the
-    // eight event variants, so a new verb cannot silently fall
+    // eleven event variants, so a new verb cannot silently fall
     // through. Unknown verbs are skipped per the §1c parser contract
     // — never counted malformed; malformed known verbs still count.
     final now = DateTime.now();
@@ -194,8 +233,11 @@ class GenericSensorDriver extends RadioDriver {
         binary: (o) => _ingest(o, now),
         energy: (o) => _ingest(o, now),
         motion: (o) => _ingest(o, now),
+        detect: (o) => _ingest(o, now),
         csi: (o) => _ingestCsi(o, now),
         wind: (o) => _ingestWind(o, now),
+        voxlPose: (o) => _ingestVoxlPose(o),
+        voxlStatus: (o) => _ingestVoxlStatus(o),
       ),
       malformed: (_) => _malformed++,
       ignored: () {},
@@ -212,6 +254,69 @@ class GenericSensorDriver extends RadioDriver {
   @visibleForTesting
   void ingestWindForTest(WindObservation o) =>
       _ingestWind(o, o.timestamp);
+
+  /// Test hook: feed one VOXL POSE observation directly.
+  @visibleForTesting
+  void ingestVoxlPoseForTest(VoxlPoseObservation o) => _ingestVoxlPose(o);
+
+  /// Test hook: feed one VOXL_STATUS observation directly.
+  @visibleForTesting
+  void ingestVoxlStatusForTest(VoxlStatusObservation o) =>
+      _ingestVoxlStatus(o);
+
+  /// Test hook: feed one VOXL announce directly.
+  @visibleForTesting
+  void announceForTest(VoxlAnnounceObservation a) {
+    _voxlAnnounces[a.sensorId] = a;
+    _capVoxlMaps();
+  }
+
+  /// Bound the VOXL latest-state maps like [_latest] (maxSensors):
+  /// a distinct-id announce storm must not grow memory without
+  /// bound. Oldest-seen (by observation timestamp) evicted first.
+  void _capVoxlMaps() {
+    _capVoxlMap(_voxlAnnounces, (a) => a.timestamp);
+    _capVoxlMap(_voxlPose, (o) => o.timestamp);
+    _capVoxlMap(_voxlStatus, (s) => s.timestamp);
+  }
+
+  void _capVoxlMap<T>(Map<String, T> map, DateTime Function(T) ts) {
+    if (map.length <= maxSensors) return;
+    final sorted = map.entries.toList()
+      ..sort((a, b) => ts(a.value).compareTo(ts(b.value)));
+    for (final e in sorted.take(map.length - maxSensors)) {
+      map.remove(e.key);
+    }
+  }
+
+  void _ingestVoxlPose(VoxlPoseObservation o) {
+    _ingested++;
+    _voxlPose[o.sensorId] = o;
+    _capVoxlMaps();
+  }
+
+  void _ingestVoxlStatus(VoxlStatusObservation o) {
+    _ingested++;
+    _voxlStatus[o.sensorId] = o;
+    _capVoxlMaps();
+  }
+
+  /// Latest VOXL VIO pose per sensor (read-only view).
+  Map<String, VoxlPoseObservation> latestVoxlPose() => Map.of(_voxlPose);
+
+  /// Latest VOXL bridge status per sensor (read-only view).
+  Map<String, VoxlStatusObservation> latestVoxlStatus() =>
+      Map.of(_voxlStatus);
+
+  /// Latest VOXL announce per sensor (read-only view).
+  Map<String, VoxlAnnounceObservation> latestVoxlAnnounces() =>
+      Map.of(_voxlAnnounces);
+
+  /// VOXL poses fresher than the 30 s staleness horizon.
+  List<VoxlPoseObservation> liveVoxlPoseObservations(DateTime now) => [
+        for (final o in _voxlPose.values)
+          if (!o.isStaleAt(now)) o
+      ];
 
   void _ingestCsi(CsiObservation o, DateTime now) {
     _ingested++;
@@ -363,6 +468,10 @@ class GenericSensorDriver extends RadioDriver {
       case SensorObsType.bearing:
       case SensorObsType.spectrum:
       case SensorObsType.motion:
+      case SensorObsType.detect:
+        // DETECT flows into the store (map overlay, evidence view,
+        // corroboration) like any observation; no virtual tripwire
+        // link — a model label is not tripwire evidence.
         break;
     }
     _pruneAt(now);
@@ -379,6 +488,15 @@ class GenericSensorDriver extends RadioDriver {
     _csi.removeWhere((_, o) => o.isStaleAt(now));
     _wind.removeWhere(
         (_, w) => now.difference(w.timestamp) > WindObservation.stalenessHorizon);
+    // VOXL pose (30 s) and status (60 s) prune on their own
+    // horizons. Announces age out after the 10 min store horizon —
+    // AppState keeps its own record and reads Standby past 30 s of
+    // silence; the driver only bounds memory here.
+    _voxlPose.removeWhere((_, o) => o.isStaleAt(now));
+    _voxlStatus.removeWhere((_, s) => s.isStaleAt(now));
+    _voxlAnnounces.removeWhere(
+        (_, a) => now.difference(a.timestamp) > maxAge);
+    _capVoxlMaps();
     _csiGateState.removeWhere((k, _) => !_csi.containsKey(k));
     if (_latest.length > maxSensors) {
       final sorted = _latest.entries.toList()

@@ -59,6 +59,22 @@ abstract class TilePackDb {
   /// All stored tile keys as `z/x/y` (XYZ), for resume: the
   /// downloader fetches only what is not already here.
   Future<Set<String>> existingTileKeys();
+
+  /// Records tiles the server confirmed do not exist (HTTP 404 /
+  /// 410 — pure-ocean tiles off the coast, which the USGS service
+  /// never serves). Default is a no-op: the web stub never
+  /// downloads, so it has nothing to record.
+  ///
+  /// Missing tiles are stored in the pack file, not the index, so
+  /// a resume skips them instead of re-requesting the same 404s
+  /// forever (a pack whose ocean tiles are missing would otherwise
+  /// never complete: the completion check requires every expected
+  /// tile to be stored *or* confirmed missing).
+  Future<void> putMissingTiles(Set<TileCoord> coords) async {}
+
+  /// All recorded-missing tile keys as `z/x/y` (XYZ). Default is
+  /// empty (no missing tiles recorded).
+  Future<Set<String>> missingTileKeys() async => {};
 }
 
 /// Opens the database at [path]. On web this returns a stub whose

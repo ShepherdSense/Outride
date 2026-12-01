@@ -39,6 +39,20 @@ class _SqfliteTilePackDb implements TilePackDb {
     _db = await openDatabase(
       _path,
       version: 1,
+      onConfigure: (db) async {
+        // Tile packs are a re-downloadable cache, not irreplaceable
+        // data: a crash may lose the last in-flight transaction,
+        // and resume re-fetches exactly the missing tiles (the
+        // download loop skips tiles already in the DB). NORMAL
+        // skips the per-transaction fsync that FULL does on every
+        // 100-tile batch commit — on Windows that fsync runs on the
+        // UI thread (sqflite FFI executes synchronously on the
+        // calling isolate) and drops frames for the whole download.
+        // Integrity is still verified (PRAGMA integrity_check + row
+        // count) before a pack is marked complete, so a torn write
+        // can never ship as a good pack.
+        await db.execute('PRAGMA synchronous = NORMAL');
+      },
       onCreate: (db, version) async {
         await db.execute(
           'CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT)',
@@ -51,7 +65,24 @@ class _SqfliteTilePackDb implements TilePackDb {
           'tile_data BLOB, '
           'UNIQUE(zoom_level, tile_column, tile_row))',
         );
+        await db.execute(
+          'CREATE TABLE IF NOT EXISTS missing_tiles ('
+          'zoom_level INTEGER, '
+          'tile_column INTEGER, '
+          'tile_row INTEGER, '
+          'UNIQUE(zoom_level, tile_column, tile_row))',
+        );
       },
+    );
+    // Packs created before the missing-tiles table existed (v1
+    // files on user devices) get it here — CREATE TABLE IF NOT
+    // EXISTS is a no-op on files that already have it.
+    await _db!.execute(
+      'CREATE TABLE IF NOT EXISTS missing_tiles ('
+      'zoom_level INTEGER, '
+      'tile_column INTEGER, '
+      'tile_row INTEGER, '
+      'UNIQUE(zoom_level, tile_column, tile_row))',
     );
     _closed = false;
   }
@@ -179,6 +210,44 @@ class _SqfliteTilePackDb implements TilePackDb {
   Future<Set<String>> existingTileKeys() async {
     final rows = await _requireDb().query(
       'tiles',
+      columns: ['zoom_level', 'tile_column', 'tile_row'],
+    );
+    return {
+      for (final row in rows)
+        '${row['zoom_level']}/${row['tile_column']}/${(1 << ((row['zoom_level'] as num).toInt())) - 1 - ((row['tile_row'] as num).toInt())}',
+    };
+  }
+
+  /// Records tiles the server confirmed do not exist (HTTP 404 /
+  /// 410). TMS row flip, same as [putTile]. Insert-or-ignore: a
+  /// tile recorded missing twice is still one row.
+  @override
+  Future<void> putMissingTiles(Set<TileCoord> coords) async {
+    if (_closed || coords.isEmpty) return;
+    final db = _requireDb();
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final coord in coords) {
+        batch.insert(
+          'missing_tiles',
+          {
+            'zoom_level': coord.z,
+            'tile_column': coord.x,
+            'tile_row': _tmsRow(coord),
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  /// Missing tile keys as `z/x/y` (XYZ) — the TMS flip reversed,
+  /// same as [existingTileKeys].
+  @override
+  Future<Set<String>> missingTileKeys() async {
+    final rows = await _requireDb().query(
+      'missing_tiles',
       columns: ['zoom_level', 'tile_column', 'tile_row'],
     );
     return {

@@ -83,6 +83,24 @@ List<Widget> sensorObservationLayer({
         continue;
       case SensorObsType.motion:
         out.add(_MotionMarker(pos: px, color: Colors.lightBlueAccent));
+      case SensorObsType.detect:
+        // VOXL detection: a bearing line from the DRONE's position
+        // when the bridge knew the heading (same glyph as the
+        // acoustic bearing — a direction, not a fix). Detections
+        // without a bearing or without the drone's GPS position are
+        // skipped here; they still corroborate via the pose path
+        // (see AppState._mergeTrackConfidence) and show in the
+        // Drone tab panel.
+        final b = o.bearingDeg;
+        if (b == null || !b.isFinite) continue;
+        out.add(_PositionedPaint(
+          pos: px,
+          size: 240,
+          painter: _BearingPainter(
+            bearingDeg: b,
+            confidence: o.confidence,
+          ),
+        ));
     }
   }
   return out;

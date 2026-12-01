@@ -1,0 +1,22 @@
+[Unit]
+Description=VOXL perception bridge for Outride (DETECT + VIO pose over UDP 49160)
+Documentation=https://github.com/ShepherdSense/Outride
+# The bridge degrades gracefully when the servers are absent (it
+# waits and auto-reconnects), so this is After-only, not Requires:
+# a missing tflite/VIO server must never stop the bridge itself.
+After=voxl-tflite-server.service voxl-open-vins-server.service network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/voxl-outride-bridge -c /etc/modalai/voxl-outride-bridge.conf
+Restart=on-failure
+RestartSec=5
+# Read-only perception feed: no privileges beyond the network + MPA
+# pipes it reads. (No ProtectSystem hardening here: the bridge reads
+# its config from /etc/modalai and the MPA pipes under /run/mpa.)
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

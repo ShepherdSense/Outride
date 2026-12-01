@@ -126,6 +126,11 @@ Duration stalenessHorizonFor(SensorObsType type) {
       return const Duration(seconds: 30);
     case SensorObsType.motion:
       return const Duration(seconds: 30);
+    case SensorObsType.detect:
+      // VOXL DETECT: 30 s (bridge forwards at most 1 Hz per
+      // sensor/label/camera; a detection is evidence about the
+      // current track for half a minute, same as MOTION/ENERGY).
+      return const Duration(seconds: 30);
   }
 }
 

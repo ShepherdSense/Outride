@@ -1,0 +1,2 @@
+# Build artifacts from `make test` / `make` (host harness binary).
+test_harness

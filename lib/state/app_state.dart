@@ -3235,6 +3235,55 @@ class AppState extends ChangeNotifier {
   // tripwire stays the detection authority; these are corroboration.
   final List<SensorObservation> sensorObservations = [];
 
+  // ---- VOXL / Modal AI perception feed (voxl_integration_spec.md) ----
+  // One entry per announced VOXL node, plus the bounded
+  // latest-detections list the Drone tab panel reads. Live data
+  // only — a node appears here when its bridge announces or sends
+  // data, never from config or placeholder.
+  final Map<String, VoxlNodeState> voxlNodes = {};
+
+  /// Latest DETECT observations across VOXL nodes, newest first,
+  /// bounded to the last [maxVoxlDetections].
+  final List<SensorObservation> latestVoxlDetections = [];
+  static const int maxVoxlDetections = 20;
+
+  /// Max distinct VOXL nodes tracked in [voxlNodes] (same bound as
+  /// GenericSensorDriver.maxSensors): a distinct-id announce storm
+  /// must not grow memory without bound. Oldest-seen evicted first.
+  static const int maxVoxlNodes = 200;
+
+  /// Evict oldest-seen VOXL nodes past [maxVoxlNodes] (by
+  /// lastSeenAt; never-seen first — defensive, nodes are only
+  /// created with data).
+  void _pruneVoxlNodes() {
+    if (voxlNodes.length <= maxVoxlNodes) return;
+    final sorted = voxlNodes.entries.toList()
+      ..sort((a, b) {
+        final ta = a.value.lastSeenAt;
+        final tb = b.value.lastSeenAt;
+        if (ta == null && tb == null) return 0;
+        if (ta == null) return -1;
+        if (tb == null) return 1;
+        return ta.compareTo(tb);
+      });
+    for (final e in sorted.take(voxlNodes.length - maxVoxlNodes)) {
+      voxlNodes.remove(e.key);
+    }
+  }
+
+  /// Aggregate VOXL status for the Sensors grid card: Connected
+  /// when any node is fresh, Standby when nodes exist but all are
+  /// stale, Off when no node has ever announced.
+  VoxlNodeStatus voxlStatusAt(DateTime now) {
+    if (voxlNodes.isEmpty) return VoxlNodeStatus.off;
+    for (final n in voxlNodes.values) {
+      if (n.statusAt(now) == VoxlNodeStatus.connected) {
+        return VoxlNodeStatus.connected;
+      }
+    }
+    return VoxlNodeStatus.standby;
+  }
+
   /// Friendly-airframe classification (Skydio P1): folds CoT
   /// platform observations, Remote ID contacts and mesh-node
   /// evidence into capability-class records. Display and
@@ -3497,6 +3546,39 @@ class AppState extends ChangeNotifier {
   void _collectSensorObservations(_DriverPoller p) {
     final d = p.driver;
     if (d is! GenericSensorDriver) return;
+    _collectFromSensorDriver(d);
+  }
+
+  /// Test seam: run the sensor-driver collection path directly
+  /// (driver → [voxlNodes] / [sensorObservations] /
+  /// [latestVoxlDetections]) without a poller timer.
+  @visibleForTesting
+  void collectSensorObservationsForTest(GenericSensorDriver d) =>
+      _collectFromSensorDriver(d);
+
+  /// Test seam: run the track-confidence merger directly (see
+  /// [_mergeTrackConfidence]) without a live tracker tick.
+  @visibleForTesting
+  MergedConfidence mergeTrackConfidenceForTest(
+          DateTime now, TrackEstimate t) =>
+      _mergeTrackConfidence(now, t);
+
+  /// Test seam: mark the attached sensor-bus poller as polled at
+  /// [now] (mirrors what a real poll tick records in
+  /// DriverStatus.lastPoll) so the merger's source-health gate
+  /// passes in tests without a polling timer.
+  @visibleForTesting
+  void markSensorPollForTest(DateTime now) {
+    for (final p in _pollers) {
+      if (p.driver.driverId == 'sensor') p.status.lastPoll = now;
+    }
+  }
+
+  void _collectFromSensorDriver(GenericSensorDriver d) {
+    // VOXL node state rides the same poller channel (no second
+    // channel): announce/pose/status snapshots every tick, DETECTs
+    // via the observation store below.
+    _collectVoxlState(d);
     final fresh = d.observationsSince(_lastSensorPull);
     if (fresh.isEmpty) return;
     _lastSensorPull = DateTime.now();
@@ -3504,12 +3586,60 @@ class AppState extends ChangeNotifier {
     if (sensorObservations.length > 500) {
       sensorObservations.removeRange(0, sensorObservations.length - 500);
     }
+    for (final o in fresh) {
+      if (o.type != SensorObsType.detect) continue;
+      final node = voxlNodes.putIfAbsent(
+          o.sensorId, () => VoxlNodeState(sensorId: o.sensorId));
+      node.lastDetectAt = o.timestamp;
+      node.detectionCount++;
+      latestVoxlDetections.insert(0, o);
+    }
+    if (latestVoxlDetections.length > maxVoxlDetections) {
+      latestVoxlDetections.removeRange(
+          maxVoxlDetections, latestVoxlDetections.length);
+    }
+    // DETECTs register nodes too — bound the map here as well.
+    _pruneVoxlNodes();
     unawaited(_emitZmetaSensorObs(fresh));
     // v0.28.0 Fleet: a sensing node shares its sensor-bus
     // observations with joined peers (encrypted, per-pair session
     // keys). shareObservation is a no-op when unjoined, when this
     // EUD has no live Silvus radio, or when no peer session exists.
     unawaited(fleetService.shareObservations(fresh));
+  }
+
+  /// Merge the driver's VOXL announce/pose/status snapshots into
+  /// [voxlNodes]. Newest wins per node; nodes are never removed
+  /// here for going quiet — a node that stops announcing reads
+  /// Standby, and Off means never announced. The map itself is
+  /// bounded ([maxVoxlNodes], oldest-seen evicted) so a
+  /// distinct-id announce storm cannot grow memory without bound.
+  void _collectVoxlState(GenericSensorDriver d) {
+    for (final a in d.latestVoxlAnnounces().values) {
+      final node = voxlNodes.putIfAbsent(
+          a.sensorId, () => VoxlNodeState(sensorId: a.sensorId));
+      final prev = node.lastAnnounce;
+      if (prev == null || !a.timestamp.isBefore(prev.timestamp)) {
+        node.lastAnnounce = a;
+      }
+    }
+    for (final p in d.latestVoxlPose().values) {
+      final node = voxlNodes.putIfAbsent(
+          p.sensorId, () => VoxlNodeState(sensorId: p.sensorId));
+      final prev = node.latestPose;
+      if (prev == null || !p.timestamp.isBefore(prev.timestamp)) {
+        node.latestPose = p;
+      }
+    }
+    for (final s in d.latestVoxlStatus().values) {
+      final node = voxlNodes.putIfAbsent(
+          s.sensorId, () => VoxlNodeState(sensorId: s.sensorId));
+      final prev = node.latestStatus;
+      if (prev == null || !s.timestamp.isBefore(prev.timestamp)) {
+        node.latestStatus = s;
+      }
+    }
+    _pruneVoxlNodes();
   }
 
   /// Emits acoustic/EO sensor observations to the ZMeta gateway.
@@ -4186,11 +4316,41 @@ class AppState extends ChangeNotifier {
         if (age.isNegative) continue; // clock skew: not evidence
         final horizon = stalenessHorizonFor(o.type);
         if (age > horizon) continue; // stale: the AV-FDTI zero-weight case
+        // Resolve the sensor's field position: lat/lon when the
+        // observation carries it; VOXL DETECTs resolve through the
+        // node's latest usable VIO pose (§7.5) — no usable pose,
+        // no vote (silence is the safe default).
+        double sensorX;
+        double sensorY;
+        double? sensorHeading;
         final slat = o.sensorLat;
         final slon = o.sensorLon;
-        if (slat == null || slon == null) continue; // no geometry, no vote
-        final m = latLonToMeters(slat, slon, origin.lat, origin.lon);
-        final c = o.corroborationFor(t, sensorX: m.x, sensorY: m.y);
+        if (slat != null && slon != null) {
+          final m = latLonToMeters(slat, slon, origin.lat, origin.lon);
+          sensorX = m.x;
+          sensorY = m.y;
+          // A DETECT that carries lat/lon still takes its heading
+          // from the node's usable VIO pose, so a nose-relative
+          // bearing can resolve (same source as the pose-position
+          // branch below; position stays lat/lon — only the
+          // heading is filled from the pose).
+          if (o.type == SensorObsType.detect) {
+            sensorHeading =
+                _voxlDetectGeometry(o.sensorId, now)?.headingDeg;
+          }
+        } else if (o.type == SensorObsType.detect) {
+          final g = _voxlDetectGeometry(o.sensorId, now);
+          if (g == null) continue; // no usable pose: no geometry, no vote
+          sensorX = g.x;
+          sensorY = g.y;
+          sensorHeading = g.headingDeg;
+        } else {
+          continue; // no geometry, no vote
+        }
+        final c = o.corroborationFor(t,
+            sensorX: sensorX,
+            sensorY: sensorY,
+            sensorHeadingDeg: sensorHeading);
         if (c.boost <= 0) continue; // silence: never a penalty
         final w = reliabilityGate(
           alignmentQuality: c.quality,
@@ -4227,6 +4387,30 @@ class AppState extends ChangeNotifier {
       contributions: gated,
       trackConsistent: _consistencyMonitor.consistent,
     );
+  }
+
+  /// Field position + heading for a VOXL node's DETECTs, from its
+  /// latest usable VIO pose — or null when there is none.
+  ///
+  /// V1 ANCHOR ASSUMPTION: the VIO origin (takeoff point) is taken
+  /// to coincide with the GPS origin — the drone launches from the
+  /// operator's position. The pose's FRD offsets are rotated into
+  /// the field ENU frame by the pose heading (see
+  /// [VoxlPoseObservation.fieldOffsetMeters]). If the drone takes
+  /// off far from the origin, DETECT bearings corroborate against
+  /// a wrong drone position; the ±25° bearing gate and the 0.15
+  /// max boost bound the damage, and a GPS position for the drone
+  /// (spec §11 follow-up) removes the assumption entirely. A pose
+  /// without a heading cannot be rotated, so it yields no geometry.
+  ({double x, double y, double headingDeg})? _voxlDetectGeometry(
+      String sensorId, DateTime now) {
+    final node = voxlNodes[sensorId];
+    final pose = node?.usablePoseAt(now);
+    if (pose == null) return null;
+    final h = pose.headingDeg;
+    if (h == null) return null;
+    final off = pose.fieldOffsetMeters(h);
+    return (x: off.x, y: off.y, headingDeg: h);
   }
 
   /// CSI corroborations for the merger (esp32_csi_pipeline_spec.md).
@@ -5690,6 +5874,81 @@ class _ZmetaRf {
   final double bwHz;
   final double? doaDeg;
   final double? energyDbfs;
+}
+
+/// VOXL node status, derived from live data only (never a
+/// placeholder) — same rule as every Sensors grid card.
+enum VoxlNodeStatus {
+  /// DETECT / POSE / STATUS / announce within 30 s.
+  connected,
+
+  /// Announced, but nothing fresh in 30 s.
+  standby,
+
+  /// Never announced.
+  off,
+}
+
+/// Live state for one VOXL node (voxl_integration_spec.md §7.5):
+/// last announce + latest pose + latest status + last DETECT time +
+/// detection count. POSE updates the node's field position for
+/// corroboration geometry (see AppState `_voxlDetectGeometry`).
+class VoxlNodeState {
+  VoxlNodeState({required this.sensorId});
+
+  final String sensorId;
+
+  /// Last registration announce from the bridge, if any.
+  VoxlAnnounceObservation? lastAnnounce;
+
+  /// Latest VIO pose (any state — usability is checked by the
+  /// consumer via [usablePoseAt]).
+  VoxlPoseObservation? latestPose;
+
+  /// Latest bridge status heartbeat, if any.
+  VoxlStatusObservation? latestStatus;
+
+  /// Timestamp of the most recent DETECT from this node, if any.
+  DateTime? lastDetectAt;
+
+  /// Total DETECTs received from this node this session.
+  int detectionCount = 0;
+
+  /// Most recent activity of any kind (announce / pose / status /
+  /// DETECT), or null when the node has never been heard from.
+  DateTime? get lastSeenAt {
+    DateTime? best;
+    for (final t in [
+      lastAnnounce?.timestamp,
+      latestPose?.timestamp,
+      latestStatus?.timestamp,
+      lastDetectAt,
+    ]) {
+      if (t == null) continue;
+      if (best == null || t.isAfter(best)) best = t;
+    }
+    return best;
+  }
+
+  /// Status at [now]: Connected when anything arrived within 30 s,
+  /// Standby when announced but stale, Off when never announced.
+  VoxlNodeStatus statusAt(DateTime now) {
+    final last = lastSeenAt;
+    if (last == null) return VoxlNodeStatus.off;
+    if (now.difference(last) <= const Duration(seconds: 30)) {
+      return VoxlNodeStatus.connected;
+    }
+    return VoxlNodeStatus.standby;
+  }
+
+  /// Latest pose usable for corroboration geometry at [now]:
+  /// state OK, quality ≥ 0.5, and fresher than the 30 s horizon.
+  /// Anything else returns null — silence is the safe default.
+  VoxlPoseObservation? usablePoseAt(DateTime now) {
+    final p = latestPose;
+    if (p == null || !p.isUsable || p.isStaleAt(now)) return null;
+    return p;
+  }
 }
 
 class _DriverPoller {

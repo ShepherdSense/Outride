@@ -47,6 +47,9 @@ extension on _SensorStatus {
 /// below the grid groups all radio/network management in one place,
 /// and "Scan for new sensors" runs a real LAN scan for Silvus radios
 /// and Meshtastic nodes on the discovery subnet.
+/// Eleven cards: the ten above plus VOXL / Modal AI (EXPERIMENTAL,
+/// drone-adjacent grouping after Camera) — the VOXL perception feed
+/// (detections + VIO pose) from a Modal AI VOXL board's bridge.
 class SensorsScreen extends StatefulWidget {
   const SensorsScreen({super.key, required this.state, this.scanRadios});
 
@@ -423,6 +426,23 @@ class _SensorsScreenState extends State<SensorsScreen> {
         open: (context) => _pushInstrument(
             context, 'Spectrum', SpectrumScreen(state: state)),
       ),
+      _SensorCard(
+        name: 'VOXL / Modal AI',
+        icon: Icons.flight,
+        desc: 'Drone cameras as a team sensor — detections + VIO pose',
+        // Modal AI's brand is dark blue/grey; steel sky blue is
+        // distinct from Wi-Fi/Bluetooth blue (0xFF60A5FA) and from
+        // every other card colour on the grid.
+        color: const Color(0xFF7DD3FC),
+        experimental: true,
+        status: switch (state.voxlStatusAt(DateTime.now())) {
+          VoxlNodeStatus.connected => _SensorStatus.connected,
+          VoxlNodeStatus.standby => _SensorStatus.standby,
+          VoxlNodeStatus.off => _SensorStatus.off,
+        },
+        open: (context) =>
+            _pushInstrument(context, 'Drone', DroneTab(state: state)),
+      ),
     ];
   }
 
@@ -738,7 +758,8 @@ class _SensorCard {
 
   /// The sensor's own colour (natural / brand): Silvus cyan, Fetch
   /// red, Meshtastic green, Wi-Fi/Bluetooth blue, GPS purple,
-  /// mmWave orange, Microphone amber, Camera pink, Spectrum indigo.
+  /// mmWave orange, Microphone amber, Camera pink, Spectrum indigo,
+  /// VOXL / Modal AI sky blue.
   final Color color;
   final bool experimental;
   final _SensorStatus status;

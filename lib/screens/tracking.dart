@@ -1619,14 +1619,39 @@ class _TrackScopeNote extends StatelessWidget {
 class HeatSmoother {
   final Map<String, _HeatCell> _cells = {};
 
+  /// Last targets handed to [smooth], by cell key. A cell still
+  /// easing toward its target (or a ghost fading out with no target
+  /// at all) is unsettled — see [settling].
+  final Map<String, double> _targets = {};
+
+  /// True while any cell is still easing toward its target or a
+  /// ghost is still fading out. The smoother only advances inside
+  /// paint(), so a painter that skips repaints must consult this:
+  /// as long as it is true the frame is still animating and the
+  /// repaint must happen. Once false, the displayed heat matches
+  /// the feed and the frame can be reused.
+  bool get settling {
+    for (final e in _cells.entries) {
+      final target = _targets[e.key];
+      if (target == null) {
+        if (e.value.v >= 0.02) return true;
+      } else if ((e.value.v - target).abs() > 0.02) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Cells to draw this frame: live cells eased toward their target,
   /// plus ghosts of recently-gone cells fading out.
   List<({double x, double y, double v})> smooth(
       List<({double x, double y, double v})> live) {
     final seen = <String>{};
+    _targets.clear();
     for (final c in live) {
       final key = _key(c.x, c.y);
       seen.add(key);
+      _targets[key] = c.v;
       final prev = _cells[key]?.v ?? 0.0;
       _cells[key] = _HeatCell(c.x, c.y, prev + (c.v - prev) * 0.35);
     }
@@ -1795,9 +1820,8 @@ class TrackingMapPainter extends CustomPainter {
         final fall = falloff(c);
         if (fall < 0.03) continue;
         final p = tr.toScreen(c.x, c.y);
-        canvas.drawCircle(
-            p, r, _softDisc(p, r, OutrideColors.amber,
-                (c.v * 130 * fall).round()));
+        _drawSoftDisc(
+            canvas, p, r, OutrideColors.amber, (c.v * 130 * fall).round());
       }
       // Hot core: redraw the strongest cells brighter for definition.
       for (final c in shadowCells) {
@@ -1805,11 +1829,8 @@ class TrackingMapPainter extends CustomPainter {
         final fall = falloff(c);
         if (fall < 0.03) continue;
         final p = tr.toScreen(c.x, c.y);
-        canvas.drawCircle(
-            p,
-            r * 0.55,
-            _softDisc(p, r * 0.55, OutrideColors.orange,
-                (c.v * 150 * fall).round()));
+        _drawSoftDisc(canvas, p, r * 0.55, OutrideColors.orange,
+            (c.v * 150 * fall).round());
       }
     }
 
@@ -1824,17 +1845,14 @@ class TrackingMapPainter extends CustomPainter {
       final rr = 1.7 * tr.scale * 0.85;
       for (final c in rtiCells) {
         final p = tr.toScreen(c.x, c.y);
-        canvas.drawCircle(p, rr,
-            _softDisc(p, rr, OutrideColors.purple, (c.v * 110).round()));
+        _drawSoftDisc(canvas, p, rr, OutrideColors.purple,
+            (c.v * 110).round());
       }
       for (final c in rtiCells) {
         if (c.v < 0.55) continue;
         final p = tr.toScreen(c.x, c.y);
-        canvas.drawCircle(
-            p,
-            rr * 0.55,
-            _softDisc(p, rr * 0.55, OutrideColors.purple,
-                (c.v * 170).round()));
+        _drawSoftDisc(canvas, p, rr * 0.55, OutrideColors.purple,
+            (c.v * 170).round());
       }
     }
 
@@ -1992,9 +2010,52 @@ class TrackingMapPainter extends CustomPainter {
   /// given alpha at the centre to transparent at the rim, so heat
   /// cells blend into one continuous shadow instead of showing
   /// hard disc edges.
-  Paint _softDisc(Offset p, double r, Color color, int alpha) => Paint()
-    ..shader = ui.Gradient.radial(
-        p, r, [color.withAlpha(alpha), color.withAlpha(0)]);
+  ///
+  /// Cached (v0.31.1 perf): the old code built a fresh
+  /// [ui.Gradient.radial] shader per disc per repaint, and the map
+  /// repaints on every poll tick — dozens of fresh GPU shader
+  /// allocations per second on a big desktop window. The cached
+  /// shader is centred on [Offset.zero] and the disc is drawn
+  /// translated to its position, so one paint serves every disc of
+  /// the same color/alpha/radius. Radius is quantized to 1 px and
+  /// alpha to 8-step buckets (invisible at these sizes) to keep
+  /// the live key set tiny across zooms; the map is bounded and
+  /// evicts oldest-first.
+  static const int _kSoftDiscCacheMax = 256;
+  static final Map<String, Paint> _softDiscPaints = {};
+
+  static Paint _cachedSoftDisc(double r, Color color, int alpha) {
+    final rq = r.round();
+    final aq = (alpha ~/ 8) * 8;
+    final key = '${color.toARGB32()}|$aq|$rq';
+    var paint = _softDiscPaints[key];
+    if (paint == null) {
+      if (_softDiscPaints.length >= _kSoftDiscCacheMax) {
+        _softDiscPaints.remove(_softDiscPaints.keys.first);
+      }
+      paint = Paint()
+        ..shader = ui.Gradient.radial(
+          Offset.zero,
+          rq.toDouble(),
+          [color.withAlpha(aq), color.withAlpha(0)],
+        );
+      _softDiscPaints[key] = paint;
+    }
+    return paint;
+  }
+
+  /// Draws one soft-edged disc at [p] using the cached gradient
+  /// paint. A zero radius or zero alpha is invisible and skipped.
+  void _drawSoftDisc(
+      Canvas canvas, Offset p, double r, Color color, int alpha) {
+    if (r <= 0 || alpha <= 0) return;
+    final rq = r.round().toDouble();
+    if (rq <= 0) return;
+    canvas.save();
+    canvas.translate(p.dx, p.dy);
+    canvas.drawCircle(Offset.zero, rq, _cachedSoftDisc(r, color, alpha));
+    canvas.restore();
+  }
 
   void _label(Canvas canvas, String text, Offset at, Color color) {
     final tp = TextPainter(
@@ -2011,8 +2072,113 @@ class TrackingMapPainter extends CustomPainter {
     tp.paint(canvas, at);
   }
 
+  /// Repaint only when something visible changed (v0.31.1 perf).
+  ///
+  /// The old `=> true` repainted the whole field canvas on every
+  /// rebuild — and the app notifies 4x/second per poll tick plus
+  /// once a second from the watchdog, so the map redrew (grid,
+  /// heat discs, links, nodes) far more often than the picture
+  /// changed. On a big desktop window that full-canvas repaint is
+  /// what reads as choppy and sluggish. Every field that paint()
+  /// reads is compared by value below; list identities are useless
+  /// here (the solver hands the painter fresh lists every tick and
+  /// [AppState.disturbedPairs] allocates a new set per access), so
+  /// the comparisons are element-wise. [TrackEstimate.timestamp]
+  /// is deliberately NOT compared — it changes on every solve even
+  /// when the dot has not moved. The heat smoothers advance only
+  /// inside paint(), so a still-easing fade keeps repainting until
+  /// it settles; once settled and the inputs are unchanged, the
+  /// previous frame is reused.
   @override
-  bool shouldRepaint(covariant TrackingMapPainter old) => true;
+  bool shouldRepaint(covariant TrackingMapPainter old) {
+    if (transform.scale != old.transform.scale ||
+        transform.ox != old.transform.ox ||
+        transform.oy != old.transform.oy) {
+      return true;
+    }
+    if (showShadow != old.showShadow ||
+        showRti != old.showRti ||
+        showHealth != old.showHealth) {
+      return true;
+    }
+    if (!_sameNodes(nodes, old.nodes)) return true;
+    if (!_sameStringSet(disturbedPairs, old.disturbedPairs)) return true;
+    if (defended.x != old.defended.x || defended.y != old.defended.y) {
+      return true;
+    }
+    if (!_sameTrack(track, old.track)) return true;
+    if (!_sameShadow(shadow, old.shadow)) return true;
+    if (!_sameRti(rti, old.rti)) return true;
+    if (!_sameNodeHealth(nodeHealth, old.nodeHealth)) return true;
+    if (operatorPos != old.operatorPos ||
+        operatorAccuracyM != old.operatorAccuracyM ||
+        operatorLive != old.operatorLive) {
+      return true;
+    }
+    if (shadowSmoother?.settling ?? false) return true;
+    if (rtiSmoother?.settling ?? false) return true;
+    return false;
+  }
+
+  static bool _sameNodes(List<NodePosition> a, List<NodePosition> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final x = a[i], y = b[i];
+      if (x.nodeId != y.nodeId ||
+          x.x != y.x ||
+          x.y != y.y ||
+          x.height != y.height ||
+          x.callsign != y.callsign) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _sameStringSet(Set<String> a, Set<String> b) {
+    if (a.length != b.length) return false;
+    for (final s in a) {
+      if (!b.contains(s)) return false;
+    }
+    return true;
+  }
+
+  /// Track position + heading only: paint() draws the dot at
+  /// (x, y) and the heading arrow from headingDeg. The timestamp
+  /// changes on every solve and must not force a repaint by itself.
+  static bool _sameTrack(TrackEstimate? a, TrackEstimate? b) {
+    if (a == null || b == null) return a == b;
+    return a.x == b.x && a.y == b.y && a.headingDeg == b.headingDeg;
+  }
+
+  static bool _sameShadow(List<ShadowCell> a, List<ShadowCell> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].x != b[i].x || a[i].y != b[i].y || a[i].v != b[i].v) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _sameRti(List<RtiCell> a, List<RtiCell> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].x != b[i].x || a[i].y != b[i].y || a[i].v != b[i].v) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _sameNodeHealth(
+      Map<String, NodeHealthStatus> a, Map<String, NodeHealthStatus> b) {
+    if (a.length != b.length) return false;
+    for (final e in a.entries) {
+      if (b[e.key] != e.value) return false;
+    }
+    return true;
+  }
 }
 
 /// Compass rose overlay for the tracking map. The map is north-up, so

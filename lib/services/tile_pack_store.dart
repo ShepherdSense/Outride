@@ -19,7 +19,11 @@
 /// pause keeps the partial DB, resume fetches only missing tiles,
 /// cancel deletes the partial pack, verify runs
 /// `PRAGMA integrity_check` + a row-count check before a pack is
-/// marked complete. Failures mark the pack `error` with a reason —
+/// marked complete. HTTP 404/410 is NOT a failure: the tile does
+/// not exist on the server (pure-ocean tiles off the coast), so it
+/// is recorded missing — never retried, never re-fetched on
+/// resume — and the pack completes when stored + missing ==
+/// expected. Failures mark the pack `error` with a reason —
 /// nothing here throws out of the public API.
 ///
 /// Web: packs are unavailable (sqflite has no web backend). The store
@@ -195,6 +199,10 @@ class TilePackStore extends ChangeNotifier {
       if (!await db.integrityOk()) return null;
       final count = await db.tileCount();
       if (count <= 0) return null;
+      // A completed coastal pack adopted without its index keeps
+      // its missing count: expected is stored + missing, so the
+      // pack still reads complete with its UNAVAILABLE note.
+      final missingCount = (await db.missingTileKeys()).length;
       final metadata = await db.readMetadata();
       // Bounds from metadata (`west,south,east,north`); unknown
       // bounds fall back to the whole world — the layer only
@@ -235,10 +243,11 @@ class TilePackStore extends ChangeNotifier {
         east: east,
         minZoom: minZoom,
         maxZoom: maxZoom,
-        expectedTiles: count,
+        expectedTiles: count + missingCount,
         fileName: fileName,
         status: TilePackStatus.complete,
         downloadedTiles: count,
+        missingTiles: missingCount,
         bytesOnDisk: await file.length(),
       );
     } catch (_) {
@@ -448,13 +457,26 @@ class TilePackStore extends ChangeNotifier {
     final control = _controls[meta.id] ??= _DownloadControl();
     control.reset();
     _activeDownloads.add(meta.id);
-    final future = _downloadLoop(meta, source, control);
+    // The future resolves only after the loop AND the trailing
+    // index save: callers awaiting downloadFuture (tests, cancel)
+    // must see the persisted state, not a still-unwritten index.
+    // (A reload immediately after the old loop-only future could
+    // read a stale packs.json and lose the finished pack.) The
+    // map entries stay until after the save, so a fresh
+    // downloadFuture(id) lookup in that window still finds the
+    // in-flight future instead of null.
+    final loopFuture = _downloadLoop(meta, source, control);
+    final future = loopFuture.then((_) async {
+      try {
+        await _saveIndex();
+      } finally {
+        _downloadFutures.remove(meta.id);
+        _activeDownloads.remove(meta.id);
+        notifyListeners();
+      }
+    });
     _downloadFutures[meta.id] = future;
     await future;
-    _downloadFutures.remove(meta.id);
-    _activeDownloads.remove(meta.id);
-    await _saveIndex();
-    notifyListeners();
   }
 
   Future<void> _downloadLoop(
@@ -480,8 +502,12 @@ class TilePackStore extends ChangeNotifier {
         'maxzoom': meta.maxZoom.toString(),
         'attribution': source.attribution,
       });
-      // Resume: skip tiles already in the file.
+      // Resume: skip tiles already in the file, and tiles already
+      // confirmed missing (HTTP 404/410 in an earlier run) — they
+      // are recorded in the pack file's missing_tiles table, so a
+      // resume never re-requests the same ocean 404s.
       final existing = await db.existingTileKeys();
+      final priorMissing = await db.missingTileKeys();
       final all = <TileCoord>[];
       for (var z = meta.minZoom; z <= meta.maxZoom; z++) {
         all.addAll(tilesForBounds(
@@ -493,9 +519,12 @@ class TilePackStore extends ChangeNotifier {
         ));
       }
       final remaining = all
-          .where((c) => !existing.contains('${c.z}/${c.x}/${c.y}'))
+          .where((c) =>
+              !existing.contains('${c.z}/${c.x}/${c.y}') &&
+              !priorMissing.contains('${c.z}/${c.x}/${c.y}'))
           .toList();
       meta.downloadedTiles = existing.length;
+      meta.missingTiles = priorMissing.length;
       meta.status = TilePackStatus.downloading;
       notifyListeners();
 
@@ -505,6 +534,10 @@ class TilePackStore extends ChangeNotifier {
       var workersDone = 0;
       var flushed = 0;
       final failed = <TileCoord>[];
+      // Tiles this run confirmed do not exist on the server
+      // (HTTP 404/410). Resolved work, not failures — persisted
+      // to the pack file at the end of the loop.
+      final missing = <TileCoord>{};
       var lastNotify = DateTime.now();
 
       void noteProgress() {
@@ -556,6 +589,7 @@ class TilePackStore extends ChangeNotifier {
           }
           if (coord == null) break;
           var ok = false;
+          var confirmedMissing = false;
           for (var attempt = 0; attempt < kTilePackMaxRetries; attempt++) {
             if (control.pauseRequested || control.cancelRequested) break;
             try {
@@ -573,6 +607,23 @@ class TilePackStore extends ChangeNotifier {
                 ok = true;
                 break;
               }
+              if (response.statusCode == 404 ||
+                  response.statusCode == 410) {
+                // The tile does not exist on the server (pure-ocean
+                // tiles off the coast 404 permanently). It is
+                // resolved work, not a failure: record it missing
+                // and never retry it. Retrying a 404 three times
+                // per tile is what stalls a coastal pack at ~96%
+                // and makes it uncompletable — the NC pack has 140
+                // ocean tiles that 404 forever, so stored can
+                // never reach expectedTiles if they count as
+                // failed. Any other non-200 (429 / 5xx / error
+                // page) is transient and falls through to retry.
+                missing.add(coord);
+                meta.missingTiles = priorMissing.length + missing.length;
+                confirmedMissing = true;
+                break;
+              }
             } catch (_) {
               // Retry below.
             }
@@ -583,6 +634,7 @@ class TilePackStore extends ChangeNotifier {
             }
           }
           if (!ok &&
+              !confirmedMissing &&
               !control.pauseRequested &&
               !control.cancelRequested) {
             failed.add(coord);
@@ -611,6 +663,18 @@ class TilePackStore extends ChangeNotifier {
         }
       }
 
+      // Record this run's confirmed-missing tiles in the pack file
+      // so a later resume skips them. Best-effort: if the write
+      // fails, the tiles are simply re-fetched — and re-confirmed
+      // missing, once each with no retries — on the next resume.
+      if (missing.isNotEmpty) {
+        try {
+          await packDb.putMissingTiles(missing);
+        } catch (_) {
+          // Best-effort only.
+        }
+      }
+
       if (control.cancelRequested) {
         await db.close();
         try {
@@ -625,7 +689,9 @@ class TilePackStore extends ChangeNotifier {
       }
 
       final stored = await db.tileCount();
+      final missingCount = priorMissing.length + missing.length;
       meta.downloadedTiles = stored;
+      meta.missingTiles = missingCount;
       final file = File(_packPath(meta));
       meta.bytesOnDisk =
           await file.exists() ? await file.length() : 0;
@@ -643,11 +709,15 @@ class TilePackStore extends ChangeNotifier {
         return;
       }
       final ok = await db.integrityOk();
-      if (!ok || stored != meta.expectedTiles) {
+      // Complete when every expected tile is stored OR confirmed
+      // missing: a coastal pack's ocean tiles 404 permanently, so
+      // stored alone can never reach expectedTiles.
+      if (!ok || stored + missingCount != meta.expectedTiles) {
         meta.status = TilePackStatus.error;
         meta.error =
             'VERIFY FAILED — STORED $stored OF ${meta.expectedTiles} '
-            'TILES. RESUME TO RETRY.';
+            'TILES ($missingCount CONFIRMED UNAVAILABLE). RESUME TO '
+            'RETRY.';
         return;
       }
       meta.status = TilePackStatus.complete;

@@ -18,8 +18,8 @@ const bool kIsExperimentalBuild = false;
 /// Full version string, carried at every version surface. On main this
 /// is the live release version; on the experimental branch it is the
 /// `-experimental` string.
-const String kExperimentalVersion = '0.31.0';
+const String kExperimentalVersion = '0.32.0';
 
 /// The live release this build is cut from. On main, the same as
 /// [kExperimentalVersion].
-const String kExperimentalBaseVersion = '0.31.0';
+const String kExperimentalBaseVersion = '0.32.0';
