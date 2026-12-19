@@ -41,7 +41,7 @@ void main() {
           home: EventsListScreen(state: state),
         ),
       );
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100)); await tester.pump();
       expect(tester.takeException(), isNull);
       expect(find.text('ACK 0 · FA 0 · NEW 2'), findsOneWidget);
 
@@ -50,18 +50,18 @@ void main() {
       // v0.29.0 live bug was that this tap updated the triage record
       // but the route never rebuilt, so the counters stayed at zero.
       await tester.tap(find.text('ACK').first);
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100)); await tester.pump();
       expect(tester.takeException(), isNull);
       expect(find.text('ACK 1 · FA 0 · NEW 1'), findsOneWidget);
 
       // FALSE ALARM the second event.
       await tester.tap(find.text('FALSE ALARM').last);
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100)); await tester.pump();
       expect(find.text('ACK 1 · FA 1 · NEW 0'), findsOneWidget);
 
       // Tapping the same verdict again clears it.
       await tester.tap(find.text('ACK').first);
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100)); await tester.pump();
       expect(find.text('ACK 0 · FA 1 · NEW 1'), findsOneWidget);
     });
   });
