@@ -1,0 +1,98 @@
+name: Temp publish sim
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download temporary release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/sim-input
+          gh release download temp-sim-2026-12-18 --pattern 'outride-sim.zip' --dir /tmp/sim-input
+          ls -lh /tmp/sim-input
+          unzip -l /tmp/sim-input/outride-sim.zip | head -n 200
+      - name: Replace docs/sim and add docs/sim-android
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, shutil, subprocess, sys
+          root = pathlib.Path('/tmp/sim-unzipped')
+          if root.exists():
+              shutil.rmtree(root)
+          root.mkdir(parents=True)
+          subprocess.run(['unzip', '-q', '/tmp/sim-input/outride-sim.zip', '-d', str(root)], check=True)
+          files = [p for p in root.rglob('*') if p.is_file() and '__MACOSX' not in p.parts]
+          print(f'Zip contains {len(files)} files')
+          for p in files[:200]:
+              print(p.relative_to(root))
+          indexes = [p for p in files if p.name == 'index.html']
+          print('index.html files:', [str(p.relative_to(root)) for p in indexes])
+          sim_src = android_src = None
+          for sim_candidate, android_candidate in [
+              (root / 'docs' / 'sim', root / 'docs' / 'sim-android'),
+              (root / 'sim', root / 'sim-android'),
+          ]:
+              if (sim_candidate / 'index.html').is_file() and (android_candidate / 'index.html').is_file():
+                  sim_src, android_src = sim_candidate, android_candidate
+                  break
+          if sim_src is None and (root / 'index.html').is_file():
+              sim_src = android_src = root
+          if sim_src is None and len(indexes) == 1:
+              sim_src = android_src = indexes[0].parent
+          if sim_src is None and len(indexes) >= 2:
+              android = [p.parent for p in indexes if 'android' in str(p.parent.relative_to(root)).lower()]
+              sim = [p.parent for p in indexes if p.parent not in android]
+              if len(android) == 1 and len(sim) == 1:
+                  sim_src, android_src = sim[0], android[0]
+          if sim_src is None:
+              print('ERROR: could not identify sim / sim-android web build(s) in zip', file=sys.stderr)
+              sys.exit(1)
+          print('sim source:', sim_src)
+          print('sim-android source:', android_src)
+          def install(src, dest_name, base):
+              dest = pathlib.Path('docs') / dest_name
+              if dest.exists():
+                  shutil.rmtree(dest)
+              shutil.copytree(src, dest, ignore=shutil.ignore_patterns('__MACOSX', '.DS_Store'))
+              index = dest / 'index.html'
+              html = index.read_text(encoding='utf-8', errors='replace')
+              new_html, count = re.subn(r'<base\s+href="[^"]*"\s*/?>', f'<base href="{base}">', html, count=1)
+              if count == 0:
+                  new_html = re.sub(r'(<head[^>]*>)', r'\1\n  <base href="' + base + '">', html, count=1)
+              index.write_text(new_html, encoding='utf-8')
+              if not ((dest / 'main.dart.js').is_file() or (dest / 'flutter_bootstrap.js').is_file()):
+                  print(f'ERROR: {dest} has no main.dart.js or flutter_bootstrap.js', file=sys.stderr)
+                  sys.exit(1)
+              version_file = dest / 'version.json'
+              print(dest_name, 'version.json:', version_file.read_text().strip() if version_file.is_file() else '(none)')
+              print(dest_name, 'base:', re.search(r'<base[^>]*>', new_html).group(0))
+              installed = [p for p in dest.rglob('*') if p.is_file()]
+              print(dest_name, 'files:', len(installed), 'bytes:', sum(p.stat().st_size for p in installed))
+          install(sim_src, 'sim', '/Outride/sim/')
+          install(android_src, 'sim-android', '/Outride/sim-android/')
+          PY
+      - name: Commit published sim builds
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add docs/sim docs/sim-android
+          git status --short
+          if git diff --cached --quiet; then
+            echo 'No changes to commit'
+            exit 0
+          fi
+          VERSION=$(python3 -c "import json,pathlib; p=pathlib.Path('docs/sim/version.json'); print(json.loads(p.read_text()).get('version','') if p.is_file() else '')")
+          if [ -n "$VERSION" ]; then
+            MSG="Publish Outride sim $VERSION to docs/sim and docs/sim-android"
+          else
+            MSG='Publish Outride sim to docs/sim and docs/sim-android'
+          fi
+          git commit -m "$MSG"
+          git push
