@@ -1,0 +1,6 @@
+# hash-backbone training; shim/audit/compare are stdlib-only.
+numpy
+# real backbone deberta/granite350/olmo2 (Windows hub only, install separately):
+# sentencepiece  # DeBERTa-v3 tokenizer
+# torch
+# transformers>=4.53  # granitemoehybrid; olmo2 needs >=4.48

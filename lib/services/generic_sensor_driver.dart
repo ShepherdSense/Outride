@@ -19,11 +19,28 @@
 ///    SEAM: at merge, exclude `sensor:` links from geometric fusion in
 ///    app_state (same treatment as `sdr:`/`esp32:` links — they carry
 ///    no link geometry).
+///    TRUST GATE: only TRUSTED observations emit virtual links. An
+///    UNTRUSTED observation (raw unauthenticated LoRa via the LR20
+///    bridge — any transmitter in range can spoof one) still lands
+///    in the observation store and corroborates a track (+0.10 cap,
+///    upgrade-only), but it can never drive the tripwire: a spoofed
+///    packet must not fabricate a detection, an audible alert, or a
+///    ZMeta event. This driver is the sole producer of `sensor:`
+///    links, so the gate here is the single choke point.
 ///
 /// HONEST SCOPE: a virtual link is the SENSOR's reported value
 /// re-detected by Outride's tripwire — threshold and classification
 /// are Outride's, the measurement is the sensor's. PIR-class binary
 /// sensors are crude presence hints, not identification.
+///
+/// VOXL / Modal AI (voxl_integration_spec.md): the same listener
+/// also takes `{"type":"sensor_announce","kind":"voxl",...}`
+/// registration datagrams (handled BEFORE the `sensor_obs` dispatch;
+/// a malformed announce is dropped silently) and the DETECT / POSE /
+/// VOXL_STATUS verbs. POSE/STATUS are per-sensor latest-state maps
+/// (same shape as CSI/WIND); DETECT flows into the observation
+/// store like any observation. Perception data in, nothing out to
+/// the aircraft.
 library;
 
 import 'dart:convert';
@@ -65,6 +82,26 @@ class GenericSensorDriver extends RadioDriver {
 
   /// sensorId → latest wind observation.
   final Map<String, WindObservation> _wind = {};
+
+  // ---- VOXL / Modal AI perception feed (voxl_integration_spec.md) ----
+  //
+  // Read-only perception data from a VOXL board's bridge: object
+  // detections (DETECT, in the observation store), VIO pose (POSE)
+  // and bridge status (VOXL_STATUS) as per-sensor latest-state maps
+  // — same shape as _csi / _wind. Node registration arrives as
+  // `sensor_announce` datagrams (kind "voxl").
+
+  /// sensorId → latest VOXL VIO pose.
+  final Map<String, VoxlPoseObservation> _voxlPose = {};
+
+  /// sensorId → latest VOXL bridge status heartbeat.
+  final Map<String, VoxlStatusObservation> _voxlStatus = {};
+
+  /// sensorId → latest VOXL node announcement (registration).
+  final Map<String, VoxlAnnounceObservation> _voxlAnnounces = {};
+
+  /// sensorId → latest Outride Marker status (illuminator platform).
+  final Map<String, MarkerStatusObservation> _markerStatus = {};
 
   /// sensorId → last evaluated CSI gate state (for flip events).
   final Map<String, bool> _csiGateState = {};
@@ -126,6 +163,8 @@ class GenericSensorDriver extends RadioDriver {
   Duration? get sampleMaxAge => const Duration(seconds: 90);
 
   int get ingestedCount => _ingested;
+  @override
+  int get eventsHeard => _ingested;
   int get malformedCount => _malformed;
 
   /// All observations at/after [ts], oldest first.
@@ -180,9 +219,29 @@ class GenericSensorDriver extends RadioDriver {
     } catch (_) {
       return; // not JSON / not ours; other drivers' traffic passes by
     }
+    // Plug-and-play registration (voxl_integration_spec.md §5.4):
+    // a `sensor_announce` is handled BEFORE the `sensor_obs`
+    // dispatch. Other kinds are ignored (future sensors announce
+    // the same way). A malformed announce is dropped silently —
+    // never counted malformed, never thrown.
+    if ('${j['obs']}'.toUpperCase() == 'MARKER_STATUS') {
+      final m = SensorProtocol.parseMarkerStatusJson(j);
+      if (m != null) { _ingested++; _markerStatus[m.sensorId] = m;
+        _capVoxlMap(_markerStatus, (o) => o.timestamp); }
+      return;
+    }
+    if ('${j['type']}' == 'sensor_announce') {
+      if (SensorProtocol.parseMarkerAnnounceId(j) != null) return;
+      final a = SensorProtocol.parseVoxlAnnounceJson(j);
+      if (a != null) {
+        _voxlAnnounces[a.sensorId] = a;
+        _capVoxlMaps();
+      }
+      return;
+    }
     // Typed dispatch: the `obs` string is resolved ONCE inside
     // SensorEvent.parseEvent; the when() below is exhaustive over the
-    // eight event variants, so a new verb cannot silently fall
+    // eleven event variants, so a new verb cannot silently fall
     // through. Unknown verbs are skipped per the §1c parser contract
     // — never counted malformed; malformed known verbs still count.
     final now = DateTime.now();
@@ -194,8 +253,11 @@ class GenericSensorDriver extends RadioDriver {
         binary: (o) => _ingest(o, now),
         energy: (o) => _ingest(o, now),
         motion: (o) => _ingest(o, now),
+        detect: (o) => _ingest(o, now),
         csi: (o) => _ingestCsi(o, now),
         wind: (o) => _ingestWind(o, now),
+        voxlPose: (o) => _ingestVoxlPose(o),
+        voxlStatus: (o) => _ingestVoxlStatus(o),
       ),
       malformed: (_) => _malformed++,
       ignored: () {},
@@ -212,6 +274,73 @@ class GenericSensorDriver extends RadioDriver {
   @visibleForTesting
   void ingestWindForTest(WindObservation o) =>
       _ingestWind(o, o.timestamp);
+
+  /// Test hook: feed one VOXL POSE observation directly.
+  @visibleForTesting
+  void ingestVoxlPoseForTest(VoxlPoseObservation o) => _ingestVoxlPose(o);
+
+  /// Test hook: feed one VOXL_STATUS observation directly.
+  @visibleForTesting
+  void ingestVoxlStatusForTest(VoxlStatusObservation o) =>
+      _ingestVoxlStatus(o);
+
+  /// Test hook: feed one VOXL announce directly.
+  @visibleForTesting
+  void announceForTest(VoxlAnnounceObservation a) {
+    _voxlAnnounces[a.sensorId] = a;
+    _capVoxlMaps();
+  }
+
+  /// Bound the VOXL latest-state maps like [_latest] (maxSensors):
+  /// a distinct-id announce storm must not grow memory without
+  /// bound. Oldest-seen (by observation timestamp) evicted first.
+  void _capVoxlMaps() {
+    _capVoxlMap(_voxlAnnounces, (a) => a.timestamp);
+    _capVoxlMap(_voxlPose, (o) => o.timestamp);
+    _capVoxlMap(_voxlStatus, (s) => s.timestamp);
+  }
+
+  void _capVoxlMap<T>(Map<String, T> map, DateTime Function(T) ts) {
+    if (map.length <= maxSensors) return;
+    final sorted = map.entries.toList()
+      ..sort((a, b) => ts(a.value).compareTo(ts(b.value)));
+    for (final e in sorted.take(map.length - maxSensors)) {
+      map.remove(e.key);
+    }
+  }
+
+  void _ingestVoxlPose(VoxlPoseObservation o) {
+    _ingested++;
+    _voxlPose[o.sensorId] = o;
+    _capVoxlMaps();
+  }
+
+  void _ingestVoxlStatus(VoxlStatusObservation o) {
+    _ingested++;
+    _voxlStatus[o.sensorId] = o;
+    _capVoxlMaps();
+  }
+
+  /// Latest VOXL VIO pose per sensor (read-only view).
+  Map<String, VoxlPoseObservation> latestVoxlPose() => Map.of(_voxlPose);
+
+  /// Latest VOXL bridge status per sensor (read-only view).
+  Map<String, VoxlStatusObservation> latestVoxlStatus() =>
+      Map.of(_voxlStatus);
+
+  /// Latest VOXL announce per sensor (read-only view).
+  Map<String, VoxlAnnounceObservation> latestVoxlAnnounces() =>
+      Map.of(_voxlAnnounces);
+
+  /// Latest Marker status per sensor (read-only view).
+  Map<String, MarkerStatusObservation> latestMarkerStatus() =>
+      Map.of(_markerStatus);
+
+  /// VOXL poses fresher than the 30 s staleness horizon.
+  List<VoxlPoseObservation> liveVoxlPoseObservations(DateTime now) => [
+        for (final o in _voxlPose.values)
+          if (!o.isStaleAt(now)) o
+      ];
 
   void _ingestCsi(CsiObservation o, DateTime now) {
     _ingested++;
@@ -353,6 +482,15 @@ class GenericSensorDriver extends RadioDriver {
       _store.removeRange(0, _store.length - maxStored);
     }
     _latest[o.sensorId] = o;
+    // Virtual-link state is TRUST-GATED (see the class doc): an
+    // untrusted observation never feeds _binaryState/_energyLevel,
+    // so poll() emits no LinkSample for it and the tripwire never
+    // sees it. The observation itself stays in the store above —
+    // corroboration only.
+    if (o.untrusted) {
+      _pruneAt(now);
+      return;
+    }
     switch (o.type) {
       case SensorObsType.energy:
         final l = o.levelDb;
@@ -363,6 +501,10 @@ class GenericSensorDriver extends RadioDriver {
       case SensorObsType.bearing:
       case SensorObsType.spectrum:
       case SensorObsType.motion:
+      case SensorObsType.detect:
+        // DETECT flows into the store (map overlay, evidence view,
+        // corroboration) like any observation; no virtual tripwire
+        // link — a model label is not tripwire evidence.
         break;
     }
     _pruneAt(now);
@@ -379,6 +521,16 @@ class GenericSensorDriver extends RadioDriver {
     _csi.removeWhere((_, o) => o.isStaleAt(now));
     _wind.removeWhere(
         (_, w) => now.difference(w.timestamp) > WindObservation.stalenessHorizon);
+    // VOXL pose (30 s) and status (60 s) prune on their own
+    // horizons. Announces age out after the 10 min store horizon —
+    // AppState keeps its own record and reads Standby past 30 s of
+    // silence; the driver only bounds memory here.
+    _voxlPose.removeWhere((_, o) => o.isStaleAt(now));
+    _voxlStatus.removeWhere((_, s) => s.isStaleAt(now));
+    _voxlAnnounces.removeWhere(
+        (_, a) => now.difference(a.timestamp) > maxAge);
+    _markerStatus.removeWhere((_, o) => o.isStaleAt(now));
+    _capVoxlMaps();
     _csiGateState.removeWhere((k, _) => !_csi.containsKey(k));
     if (_latest.length > maxSensors) {
       final sorted = _latest.entries.toList()
@@ -389,10 +541,26 @@ class GenericSensorDriver extends RadioDriver {
     }
     // Virtual-link state follows the store: a sensor silent past the
     // store horizon stops emitting links (no phantom sensors).
-    _energyLevel.removeWhere((k, _) =>
-        !_latest.containsKey(k) || _latest[k]!.type != SensorObsType.energy);
-    _binaryState.removeWhere((k, _) =>
-        !_latest.containsKey(k) || _latest[k]!.type != SensorObsType.binary);
+    // Trust rule (review fix): only a TRUSTED latest observation
+    // drives virtual-link removal. An untrusted observation
+    // overwrites _latest[sensorId] on ingest (the store keeps
+    // provenance), so without this a spoofed untrusted ENERGY
+    // datagram for a trusted PIR's id would evict that PIR's
+    // _binaryState and silence its tripwire link until its next
+    // trusted datagram. An untrusted latest therefore leaves the
+    // link state untouched.
+    _energyLevel.removeWhere((k, _) {
+      final latest = _latest[k];
+      if (latest == null) return true;
+      if (latest.untrusted) return false;
+      return latest.type != SensorObsType.energy;
+    });
+    _binaryState.removeWhere((k, _) {
+      final latest = _latest[k];
+      if (latest == null) return true;
+      if (latest.untrusted) return false;
+      return latest.type != SensorObsType.binary;
+    });
   }
 
   @override

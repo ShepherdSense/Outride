@@ -1,0 +1,1 @@
+[{"action":{"action":"set_setting","args":{"setting":"fetch_voice_muted","value":true}},"phrase":"start quiet hours"},{"action":{"action":"set_setting","args":{"setting":"fetch_voice_muted","value":false}},"phrase":"end quiet hours"}]

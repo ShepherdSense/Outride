@@ -45,9 +45,11 @@ class SilvusUsbWatcher extends DeviceWatcher {
     Future<List<String>> Function()? listInterfaceAddresses,
     Future<bool> Function(String ip)? validate,
     Set<String> Function()? knownAddresses,
+    void Function(String ip)? onHandshakeFailure,
   })  : _listAddrs = listInterfaceAddresses ?? _defaultListAddrs,
         _validate = validate ?? _defaultValidate,
-        _knownAddresses = knownAddresses ?? _noKnown;
+        _knownAddresses = knownAddresses ?? _noKnown,
+        _onHandshakeFailure = onHandshakeFailure;
 
   /// Silvus USB-CDC subnet (field setup: Radio 1 @ .182).
   static const usbSubnetPrefix = '172.17.97.';
@@ -68,6 +70,12 @@ class SilvusUsbWatcher extends DeviceWatcher {
   /// Replug needs no re-validation: the config is never deleted, so
   /// the existing poller resumes on its own.
   final Set<String> Function() _knownAddresses;
+
+  /// USB link present but the handshake failed: the operator gets
+  /// a plain reason instead of silence (Jeremy, Dec 15). Throttled
+  /// here so a dead radio does not banner every poll.
+  final void Function(String ip)? _onHandshakeFailure;
+  DateTime? _lastFailureNote;
   static Set<String> _noKnown() => const {};
 
   /// Default seam: flatten NetworkInterface.list() to addresses.
@@ -109,7 +117,15 @@ class SilvusUsbWatcher extends DeviceWatcher {
     if (_knownAddresses().contains(usbDefaultIp)) return const [];
     // Validate with the real handshake before claiming anything.
     final ok = await _validate(usbDefaultIp);
-    if (!ok) return const [];
+    if (!ok) {
+      final now = DateTime.now();
+      if (_lastFailureNote == null ||
+          now.difference(_lastFailureNote!) > const Duration(minutes: 2)) {
+        _lastFailureNote = now;
+        _onHandshakeFailure?.call(usbDefaultIp);
+      }
+      return const [];
+    }
     return const [
       AutoConnectCandidate(
         familyId: 'silvus',

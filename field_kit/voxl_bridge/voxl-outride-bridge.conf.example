@@ -1,0 +1,75 @@
+# voxl-outride-bridge.conf — example config for the VOXL perception bridge.
+#
+# Install: copy to /etc/modalai/voxl-outride-bridge.conf and edit the
+# values below, then `systemctl enable --now voxl-outride-bridge`.
+# Lines starting with # are comments. Unknown keys are ignored (logged).
+
+# Outride app destination. Default is the subnet broadcast so NO
+# app-IP configuration is needed on a shared LAN — the app hears the
+# announce and registers the node. Set a single app IP instead if
+# broadcast is blocked on your network.
+app_ip = 255.255.255.255
+app_port = 49160
+
+# Node id the app sees (max 48 chars). Default is voxl2_<airframe>;
+# override per aircraft when several fly at once.
+sensor_id = voxl2_starling
+
+# Airframe / board model shown in the app (announce).
+model = Starling 2 Max
+
+# VOXL SDK version shown in STATUS / announce (e.g. 1.8.1).
+sdk = 1.8.1
+
+# Model name shown in STATUS (from voxl-tflite-server's config).
+tflite_model = yolov11n
+
+# MPA pipe names (NOT paths — the MPA resolves /run/mpa/<name>).
+# tflite_pipe is the *_tflite_data metadata pipe for your tflite
+# instance (add the output_pipe_prefix when allow_multiple is on).
+tflite_pipe = mobilenet_tflite_data
+vio_pipe = ov
+
+# Cameras feeding detection (comma-separated pipe names, as named in
+# voxl-camera-server). Shown in the Drone tab panel.
+cameras = hires_small_color
+
+# Horizontal field of view, degrees — from the camera datasheet /
+# voxl-camera-server config. Bearings scale LINEARLY with this
+# value, so measure it, don't guess it. Per-camera overrides:
+# hfov_<camera_pipe> = <deg> (e.g. hfov_tracking_front = 100.0).
+# Default 60.0 is a PLACEHOLDER — set the real value before
+# trusting bearings.
+hfov_deg = 60.0
+
+# Detections below this confidence are not forwarded (default 0.5;
+# never below the model's own threshold).
+min_confidence = 0.5
+
+# Rate limits (spec §6.3): at most one DETECT per (label, camera)
+# per detect_min_interval_ms; POSE at most every pose_min_interval_ms.
+detect_min_interval_ms = 1000
+pose_min_interval_ms = 500
+
+# Absolute heading = VIO yaw + heading_offset_deg. Set this to the
+# drone's COMPASS heading at takeoff (the VIO frame's yaw
+# reference). FAIL-SAFE DEFAULT: until this line is set, the bridge
+# sends NO absolute heading — DETECTs carry the nose-relative
+# bearing only, and POSE omits heading_deg. A default of 0.0 would
+# be a lie (VIO yaw + 0 presented as north-referenced when it is
+# not), so 0.0 is never assumed: uncomment and set the real takeoff
+# heading to enable absolute bearings. The yaw convention itself is
+# UNVERIFIED (spec §3.2): confirm it against a compass + known
+# target on the bench (see README).
+# heading_offset_deg = 0.0
+
+# 1 = derive heading from VIO (yaw + offset above, only when the
+# offset is configured); 0 = send no heading (bearings stay
+# nose-relative, DETECTs still flow).
+heading_from_vio = 1
+
+# Announce + STATUS heartbeat cadence, seconds (default 30).
+announce_interval_s = 30
+
+# 1 = log every datagram (noisy; debugging only).
+verbose = 0

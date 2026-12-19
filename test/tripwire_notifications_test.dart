@@ -71,6 +71,7 @@ FetchEvent _event({
   bool accel = false,
   bool mic = false,
   bool mmwave = false,
+  bool untrusted = false,
   DateTime? at,
 }) =>
     FetchEvent(
@@ -81,6 +82,7 @@ FetchEvent _event({
       gpsFix: true,
       lat: 35.0 + 0.00011,
       lon: -79.0,
+      untrusted: untrusted,
     );
 
 Future<({AppState state, _FakeSynth synth, _FakeNotifier notifier})>
@@ -126,6 +128,26 @@ void main() {
       expect(notifier.posted.single.title, 'Outride — Fetch trip');
       expect(notifier.posted.single.body,
           'Possible person, north, twelve meters');
+    });
+
+    test('untrusted LR20 trip speaks nothing and posts nothing — '
+        'regression (a spoofed LoRa packet must not bark or push)', () async {
+      final (:state, :synth, :notifier) = await _setUp();
+      addTearDown(state.dispose);
+      final driver = FetchDriver();
+      addTearDown(driver.dispose);
+      driver.ingestForTest(_event(mmwave: true, untrusted: true));
+      state.announceFetchTripsForTest(driver);
+      await _settle();
+      expect(synth.spoken, isEmpty);
+      expect(notifier.posted, isEmpty);
+      // And the skip does not poison the dedupe: a trusted trip
+      // afterwards still speaks and posts.
+      driver.ingestForTest(_event(accel: true));
+      state.announceFetchTripsForTest(driver);
+      await _settle();
+      expect(synth.spoken, ['Movement, north, twelve meters']);
+      expect(notifier.posted, hasLength(1));
     });
 
     test('notification fires when voice is off', () async {
@@ -187,8 +209,7 @@ void main() {
       expect(notifier.posted, hasLength(1));
     });
 
-    test('same event re-reported does not double-post', () async {
-      final (:state, :synth, :notifier) = await _setUp();
+    test('same event re-reported does not double-post', () async {      final (:state, :synth, :notifier) = await _setUp();
       addTearDown(state.dispose);
       final driver = FetchDriver();
       addTearDown(driver.dispose);

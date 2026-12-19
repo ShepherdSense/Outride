@@ -28,7 +28,13 @@
 ///    ±several m), and at 0 m the bearing of identical points is
 ///    atan2(0,0) = 0 ("north") — a direction invented where none
 ///    exists. Below ~10 m the alert speaks the sensor phrase only.
-/// 4. No RSSI ranging: the event stream carries no RSSI fields
+/// 4. People counts: "three possible people" is spoken ONLY when
+///    the fused estimate (fetch_people_estimate.dart) supports
+///    three distinct tripping transmitters with mmWave/mic
+///    corroboration. A single mmWave OT1 pin never becomes a
+///    number, radios alone speak as "new devices", and the word
+///    is always "possible" — devices are not people.
+/// 5. No RSSI ranging: the event stream carries no RSSI fields
 ///    (ble_nearby / wifi_beacons are counts only), so there is no
 ///    honest range signal without positions. Nothing here promises
 ///    it.
@@ -48,6 +54,7 @@ library;
 import 'dart:math' as math;
 
 import '../models/fetch_event.dart';
+import 'fetch_people_estimate.dart';
 
 /// Operator position with its capture time. Older than 60 s it is
 /// stale and counts as unavailable — a direction built on a stale
@@ -124,6 +131,18 @@ class FetchVoiceAlerts {
 
   final Map<FetchTripSensor, DateTime> _lastSpoken = {};
 
+  /// Last multi-detection announcement: count, whether it was
+  /// corroborated ("possible people") or radios-only ("new
+  /// devices"), and when. A rising count or a corroboration
+  /// upgrade speaks immediately; a repeat of the same scene is
+  /// suppressed for [peopleRepeatWindow].
+  final Map<String,
+          ({int count, bool corroborated, DateTime at, DateTime eventAt})>
+      _lastPeopleByBall = {};
+
+  /// Repeat suppression for the SAME multi-people scene.
+  static const Duration peopleRepeatWindow = Duration(seconds: 60);
+
   /// Short spoken phrase per sensor channel. A few words each; the
   /// mmWave channel is the person-class channel ("Possible person").
   static String sensorPhrase(FetchTripSensor sensor) => switch (sensor) {
@@ -181,10 +200,27 @@ class FetchVoiceAlerts {
     final r = roundedDistanceMeters(meters);
     if (meters <= 20) {
       const words = [
-        'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven',
-        'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen',
-        'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen',
-        'nineteen', 'twenty',
+        'zero',
+        'one',
+        'two',
+        'three',
+        'four',
+        'five',
+        'six',
+        'seven',
+        'eight',
+        'nine',
+        'ten',
+        'eleven',
+        'twelve',
+        'thirteen',
+        'fourteen',
+        'fifteen',
+        'sixteen',
+        'seventeen',
+        'eighteen',
+        'nineteen',
+        'twenty',
       ];
       return '${words[r]} ${r == 1 ? 'meter' : 'meters'}';
     }
@@ -250,8 +286,9 @@ class FetchVoiceAlerts {
     double? heading,
     ThrowPoint? throwPoint,
     DateTime? now,
+    String? basePhrase,
   }) {
-    final phrase = sensorPhrase(sensor);
+    final phrase = basePhrase ?? sensorPhrase(sensor);
     final at = now ?? DateTime.now();
     final op = operatorPosition != null && operatorPosition.freshAt(at)
         ? operatorPosition
@@ -303,7 +340,67 @@ class FetchVoiceAlerts {
     OperatorPosition? operatorPosition,
     double? heading,
     ThrowPoint? throwPoint,
+    List<FetchEvent> history = const [],
   }) {
+    // Multi-detection estimate first: three distinct transmitters
+    // tripping with physical corroboration speaks as "Three
+    // possible people" (+ direction/distance when honestly
+    // known), even inside a single sensor's repeat window — the
+    // scene changed, so the operator hears the new count. The
+    // estimate is computed over [history] + this event, same ball
+    // only; a lone mmWave/mic/accel trip can never reach it.
+    if (event.anyTrip) {
+      final estimate = estimateFetchPeople(
+        [...history, event],
+        now,
+        ballId: event.ballId,
+      );
+      final base = estimate.spokenBase;
+      final n = estimate.possiblePeople ?? 0;
+      if (base != null && n >= 2) {
+        final last = _lastPeopleByBall[event.ballId];
+        final sameScene = last != null &&
+            now.difference(last.at) < peopleRepeatWindow &&
+            // An older event processed after a newer announcement
+            // (same poll, newest first) must not re-speak a stale
+            // count over the fresher one.
+            (event.receivedAt.isBefore(last.eventAt) ||
+                (n <= last.count &&
+                    (!estimate.corroborated || last.corroborated)));
+        if (!sameScene) {
+          _lastPeopleByBall[event.ballId] = (
+            count: n,
+            corroborated: estimate.corroborated,
+            at: now,
+            eventAt: event.receivedAt,
+          );
+          // The corroborating/physical channel carries the phrase
+          // (and its throttle stamp) when present.
+          final carrier = event.mmwaveTrip
+              ? FetchTripSensor.mmwave
+              : event.micTrip
+                  ? FetchTripSensor.mic
+                  : event.bleTrip
+                      ? FetchTripSensor.ble
+                      : FetchTripSensor.wifi;
+          _lastSpoken[carrier] = now;
+          return buildPhrase(
+            event,
+            carrier,
+            operatorPosition: operatorPosition,
+            heading: heading,
+            throwPoint: throwPoint,
+            now: now,
+            basePhrase: base,
+          );
+        }
+        // Same scene already announced: do not re-speak it as a
+        // bare sensor phrase either — that would downgrade the
+        // count the operator just heard. A genuinely new channel
+        // (accel: the ball itself moved) still breaks through.
+        if (!event.accelTrip) return null;
+      }
+    }
     for (final sensor in sensorPriority) {
       if (!event.tripped(sensor)) continue;
       final last = _lastSpoken[sensor];

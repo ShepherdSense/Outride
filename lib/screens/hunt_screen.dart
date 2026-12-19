@@ -42,7 +42,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/hunt_tracker.dart';
-import '../services/offline_map_source.dart';
+import 'package:http/http.dart' as http;
+
+import '../services/geo_projection.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
 
@@ -64,9 +66,8 @@ class _HuntScreenState extends State<HuntScreen> {
   Timer? _flashTimer;
   bool _flash = false;
   String _note = 'NO SAMPLES YET — NOTHING HEARD, NOT NOTHING PRESENT.';
-  String _tileStatus = 'NO CACHED TILE';
+  String _tileStatus = 'NO TILE — OFFLINE OR NO COVERAGE';
   ui.Image? _tileImage;
-  TileCoord? _originCoord;
 
   late final TextEditingController _emitter;
   late final TextEditingController _rssi;
@@ -135,11 +136,10 @@ class _HuntScreenState extends State<HuntScreen> {
       if (origin == null) return;
       const zoom = 16;
       final coord = latLonToTile(origin.lat, origin.lon, zoom);
-      _originCoord = coord;
-      final result = await widget.state.tileCache
-          .refresh(widget.state.selectedTileSource, coord);
-      if (!mounted || result.bytes == null) return;
-      final codec = await ui.instantiateImageCodec(result.bytes!);
+      final resp = await http.get(Uri.parse(
+          'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${coord.z}/${coord.y}/${coord.x}')).timeout(const Duration(seconds: 8));
+      if (!mounted || resp.statusCode != 200) return;
+      final codec = await ui.instantiateImageCodec(resp.bodyBytes);
       final frame = await codec.getNextFrame();
       if (!mounted) {
         frame.image.dispose();
@@ -147,9 +147,7 @@ class _HuntScreenState extends State<HuntScreen> {
       }
       setState(() {
         _tileImage = frame.image;
-        _tileStatus = result.isStale
-            ? 'CACHED TILE (STALE — REFRESH FAILED)'
-            : 'CACHED TILE (REFRESHED ON OPEN)';
+        _tileStatus = 'USGS IMAGERY TILE (LIVE FETCH)';
       });
     } catch (_) {
       // Missing tile degrades to the labeled blank grid, never a crash.
@@ -253,7 +251,7 @@ class _HuntScreenState extends State<HuntScreen> {
                 const SizedBox(height: 6),
                 Text(
                   'TILE: $_tileStatus · '
-                  '${widget.state.selectedTileSource.attribution}',
+                  'USGS NATIONAL MAP',
                   style: OutrideType.section(10).copyWith(
                     color: OutrideColors.muted,
                   ),
@@ -296,15 +294,7 @@ class _HuntScreenState extends State<HuntScreen> {
                 );
                 return CustomPaint(
                   size: size,
-                  painter: TileBackgroundPainter(
-                    placements: [
-                      TilePlacement(
-                        rect: Offset.zero & size,
-                        coord: _originCoord ?? const TileCoord(0, 0, 0),
-                        image: _tileImage,
-                      ),
-                    ],
-                  ),
+                  painter: _TileBackdropPainter(image: _tileImage),
                   foregroundPainter: _HeatPainter(
                     cells: grid?.cellsSorted ?? const [],
                     loudest: loudest,
@@ -512,4 +502,27 @@ class _HeatPainter extends CustomPainter {
       loudest != oldDelegate.loudest ||
       cellSizeMeters != oldDelegate.cellSizeMeters ||
       halfExtentMeters != oldDelegate.halfExtentMeters;
+}
+
+class _TileBackdropPainter extends CustomPainter {
+  const _TileBackdropPainter({this.image});
+  final ui.Image? image;
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(Offset.zero & size, Paint()..color = const Color(0xFF0b0e11));
+    final img = image;
+    if (img != null) {
+      paintImage(canvas: canvas, rect: Offset.zero & size, image: img, fit: BoxFit.cover);
+    } else {
+      final p = Paint()..color = const Color(0xFF22303a)..strokeWidth = 1;
+      for (double x = 0; x < size.width; x += 32) {
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), p);
+      }
+      for (double y = 0; y < size.height; y += 32) {
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), p);
+      }
+    }
+  }
+  @override
+  bool shouldRepaint(_TileBackdropPainter old) => old.image != image;
 }

@@ -21,7 +21,7 @@ import 'dart:math' as math;
 
 import 'tracking.dart';
 
-/// The six observation types on the Outride sensor bus.
+/// The seven observation types on the Outride sensor bus.
 enum SensorObsType {
   /// Lidar / time-of-flight / ultrasonic: distance (+ optional angle).
   range,
@@ -40,6 +40,13 @@ enum SensorObsType {
 
   /// Camera motion event: zone/label (+ optional local snapshot ref).
   motion,
+
+  /// VOXL / Modal AI object detection: model label + confidence +
+  /// bearing (absolute when the drone's heading is known, else
+  /// relative to the nose) + camera. Range is null in v1 — never
+  /// estimated from box size. A model label is a label, never an
+  /// identification; DETECT stays local-only (see [toZMetaPayload]).
+  detect,
 }
 
 /// Upgrade-only corroboration verdict for one observation against one
@@ -102,6 +109,17 @@ class SensorObservation {
     this.zone,
     this.zoneLabel,
     this.snapshotRef,
+    // DETECT
+    this.detectLabel,
+    this.bearingRelDeg,
+    this.detectCam,
+    // Provenance: true when the observation arrived over an
+    // unauthenticated link (the LR20 bridge's `trust: "untrusted"`).
+    // Untrusted observations still corroborate (upgrade-only, capped)
+    // but NEVER drive the tripwire: GenericSensorDriver emits no
+    // virtual LinkSample for them, and the fleet re-share carries
+    // the flag so peers can't mistake them for trusted local sensors.
+    this.untrusted = false,
   });
 
   final SensorObsType type;
@@ -154,6 +172,28 @@ class SensorObservation {
   /// The image itself is never shipped to ZMeta or off-device.
   final String? snapshotRef;
 
+  // --- DETECT ---
+  /// Model class label (e.g. COCO `person`, `car`) from the VOXL
+  /// tflite model. A LABEL, never an identification — the UI shows
+  /// it as `MODEL: <label>`.
+  final String? detectLabel;
+
+  /// Bearing relative to the drone's forward axis, degrees
+  /// (-180..180; positive = right/starboard). Present whenever a
+  /// box is present; lets the team use the detection even before
+  /// the drone's heading is known.
+  final double? bearingRelDeg;
+
+  /// Camera pipe name the detection came from (e.g.
+  /// `hires_small_color`).
+  final String? detectCam;
+
+  /// True when this observation arrived over an unauthenticated
+  /// link (raw LoRa via the LR20 bridge, no encryption). Trusted
+  /// by default: the UART path is a local wired feed, and a UDP
+  /// datagram with no `trust` field predates the flag.
+  final bool untrusted;
+
   /// Strongest spectral peak, or null when no bins / all flat.
   ({double hz, double mag})? get spectralPeak {
     if (freqHz.isEmpty || magnitudes.isEmpty) return null;
@@ -170,13 +210,44 @@ class SensorObservation {
   /// (x east, y north — the caller converts from lat/lon with the
   /// app's GPS origin; this model stays projection-free).
   ///
+  /// [sensorHeadingDeg] is the sensor platform's heading, clockwise
+  /// from north, when the caller knows it. Only the DETECT case
+  /// uses it: it resolves a nose-relative bearing into an absolute
+  /// one when the bridge could not (no heading on the board).
+  ///
   /// Returns [Corroboration.none] ("no opinion") whenever the geometry
   /// doesn't line up OR the inputs are missing — silence is the safe
   /// default. Never negative. Never a veto.
+  ///
+  /// Trust cap (review fix): an UNTRUSTED observation corroborates
+  /// at most +0.10, whatever its type — RANGE could otherwise reach
+  /// +0.25, BEARING +0.20, MOTION +0.15, DETECT +0.15 from a spoofed
+  /// LoRa report. The cap lives here, in [corroborationFor], the
+  /// single choke point every caller (app merger, tests) goes
+  /// through; BINARY is already +0.10 so it is unaffected.
   Corroboration corroborationFor(
     TrackEstimate track, {
     required double sensorX,
     required double sensorY,
+    double? sensorHeadingDeg,
+  }) {
+    final c = _corroborationForUncapped(track,
+        sensorX: sensorX,
+        sensorY: sensorY,
+        sensorHeadingDeg: sensorHeadingDeg);
+    if (!untrusted || c.boost <= 0.10) return c;
+    return Corroboration(
+      boost: 0.10,
+      quality: c.quality,
+      note: '${c.note} (untrusted: capped at +0.10)',
+    );
+  }
+
+  Corroboration _corroborationForUncapped(
+    TrackEstimate track, {
+    required double sensorX,
+    required double sensorY,
+    double? sensorHeadingDeg,
   }) {
     switch (type) {
       case SensorObsType.range:
@@ -262,6 +333,55 @@ class SensorObservation {
           // unknown, so alignment is binary, not graded
           note: 'Camera motion near track',
         );
+
+      case SensorObsType.detect:
+        // VOXL object detection (voxl_integration_spec.md §7.2):
+        // upgrade-only, bearing gate Δ ≤ 25° (same tolerance as
+        // acoustic bearing) around the drone-to-track bearing,
+        // scaled by the model's detection confidence, max ~0.15.
+        // The absolute bearing comes from the bridge when it knew
+        // the drone's heading; otherwise the nose-relative bearing
+        // is resolved here against the caller-supplied heading.
+        // Bearings are ESTIMATES from camera geometry (pinhole
+        // approximation, no lens correction in v1). The RANGE
+        // distance gate applies ONLY when dist_m is present (null
+        // in v1 — never estimated from box size). No usable pose
+        // means the caller never calls this with a real sensor
+        // position; a degenerate input here still returns none.
+        double? b = bearingDeg;
+        final rel = bearingRelDeg;
+        final h = sensorHeadingDeg;
+        if ((b == null || !b.isFinite) && rel != null && h != null) {
+          if (rel.isFinite && h.isFinite) b = (h + rel) % 360;
+        }
+        if (b == null || !b.isFinite) return Corroboration.none;
+        final dx = track.x - sensorX;
+        final dy = track.y - sensorY;
+        if (_hypot(dx, dy) < 1.0) return Corroboration.none;
+        final trackAngle = _bearingDeg(dx, dy);
+        var diff = (trackAngle - b).abs() % 360;
+        if (diff > 180) diff = 360 - diff;
+        // Same ±25° tolerance as the acoustic bearing gate: the
+        // box-center bearing is a pinhole estimate.
+        if (diff > 25) return Corroboration.none;
+        final align = 1 - (diff / 25).clamp(0.0, 1.0);
+        final d = distanceM;
+        if (d != null) {
+          if (!d.isFinite || d <= 0) return Corroboration.none;
+          final trackDist = _hypot(dx, dy);
+          if ((trackDist - d).abs() > 12.0) return Corroboration.none;
+        }
+        final label = detectLabel ?? 'unknown';
+        final cam = detectCam ?? 'unknown camera';
+        return Corroboration(
+          boost: (0.05 + 0.10 * align) * confidence.clamp(0.0, 1.0),
+          quality: align,
+          // Source-named, not hardcoded VOXL: EUD cameras emit
+          // DETECT too (Dec 15 2026) and must not read as VOXL.
+          note: 'DETECT MODEL ($sensorId): $label ($cam) bearing '
+              '${b.toStringAsFixed(0)}° aligns with track '
+              '(Δ${diff.toStringAsFixed(0)}°)',
+        );
     }
   }
 
@@ -288,6 +408,10 @@ class SensorObservation {
   ///   + corroboration, never exported.
   /// - RANGE/BINARY/ENERGY → null. There is no LIDAR/PIR modality and
   ///   shoehorning them into EO/IR would misstate the measurement.
+  /// - DETECT → null. The EO arm bans class_name/confidence/
+  ///   classification/label — a model label must never be exported
+  ///   as a classification. DETECT stays local-only: map overlay +
+  ///   corroboration, never exported.
   Map<String, dynamic>? toZMetaPayload() {
     switch (type) {
       case SensorObsType.motion:
@@ -307,6 +431,7 @@ class SensorObservation {
       case SensorObsType.range:
       case SensorObsType.binary:
       case SensorObsType.energy:
+      case SensorObsType.detect:
         return null;
     }
   }

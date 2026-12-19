@@ -27,6 +27,10 @@ void main() {
   // Round-trip scope: the six observation verbs delegate to the
   // legacy encoder (byte-identical output, asserted in the group
   // below); CSI/WIND use new encoders, proven here by round-trip.
+  // The legacy encoder emits the provenance field 'trust': 'trusted'
+  // (untrusted observations carry 'untrusted'), so the six fixtures
+  // below carry it — the wire format changed with the LR20 trust
+  // gate, and the test asserts the CURRENT format round-trips.
   // Two edges: a CSI datagram omitting wind_gated gains the
   // fail-safe default on first encode (idempotent thereafter), and
   // lat/lon (0,0) is dropped by the parsers (pre-existing).
@@ -41,6 +45,7 @@ void main() {
         'lat': 35.0,
         'lon': -79.0,
         't': _t,
+        'trust': 'trusted',
       });
     });
 
@@ -52,6 +57,7 @@ void main() {
         'bearing_deg': 137.0,
         'confidence': 0.8,
         't': _t,
+        'trust': 'trusted',
       });
     });
 
@@ -63,6 +69,7 @@ void main() {
         'freq_hz': [120.0, 240.0, 480.0],
         'magnitudes': [0.2, 0.9, 0.15],
         't': _t,
+        'trust': 'trusted',
       });
     });
 
@@ -73,6 +80,7 @@ void main() {
         'sensor': 'pir1',
         'triggered': true,
         't': _t,
+        'trust': 'trusted',
       });
     });
 
@@ -83,6 +91,7 @@ void main() {
         'sensor': 'rf1',
         'level_db': -67.0,
         't': _t,
+        'trust': 'trusted',
       });
     });
 
@@ -94,6 +103,7 @@ void main() {
         'zone': '3',
         'zone_label': 'north-fence',
         't': _t,
+        'trust': 'trusted',
       });
     });
 

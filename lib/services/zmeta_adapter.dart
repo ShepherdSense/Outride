@@ -316,6 +316,10 @@ Map<String, dynamic>? zmetaSensorObservation({
   required String platformId,
   required SensorObservation obs,
 }) {
+  // Trust gate (review fix, defense in depth beside the
+  // _emitZmetaSensorObs skip in AppState): an untrusted observation
+  // never becomes a ZMeta event, whatever the call site.
+  if (obs.untrusted) return null;
   final inner = obs.toZMetaPayload();
   if (inner == null) return null;
   final modality = '${inner['modality'] ?? ''}';

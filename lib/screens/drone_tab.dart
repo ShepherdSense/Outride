@@ -27,8 +27,10 @@ import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../models/sensor_observation.dart';
 import '../services/airframe_identity.dart';
 import '../services/drone_stream.dart';
+import '../services/sensor_protocol.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
 
@@ -390,12 +392,152 @@ class _DroneTabState extends State<DroneTab> {
           ),
         ),
         const SizedBox(height: 12),
+        // ---- VOXL perception (Modal AI) ---------------------------
+        // Perception data only — detections + VIO pose from the
+        // bridge on the VOXL board. No video stream in v1; the
+        // VIEWER ONLY footer below covers VOXL too. The panel
+        // rebuilds on AppState notifications (new detections arrive
+        // via the sensor poller).
+        ListenableBuilder(
+          listenable: state,
+          builder: (context, _) => _voxlPanel(),
+        ),
+        const SizedBox(height: 12),
         Text(
           'VIEWER ONLY — OUTRIDE SENDS NOTHING TO THE AIRCRAFT. NO '
           'FLIGHT, GIMBAL, OR CAMERA CONTROL EXISTS IN THIS TAB.',
           style: OutrideType.section(10).copyWith(height: 1.6),
         ),
       ],
+    );
+  }
+
+  /// VOXL / Modal AI perception panel (voxl_integration_spec.md §7.7).
+  Widget _voxlPanel() {
+    final state = widget.state;
+    final now = DateTime.now();
+    final nodes = state.voxlNodes.values.toList()
+      ..sort((a, b) => a.sensorId.compareTo(b.sensorId));
+    final detections = state.latestVoxlDetections.take(5).toList();
+    return OutridePanel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('VOXL PERCEPTION (MODAL AI)',
+              style: OutrideType.section(11)),
+          const SizedBox(height: 8),
+          if (nodes.isEmpty)
+            Text(
+              'NO VOXL NODE ANNOUNCED. START THE BRIDGE ON THE VOXL '
+              'BOARD — SEE field_kit/voxl_bridge/README.md.',
+              style: OutrideType.section(10).copyWith(height: 1.6),
+            )
+          else
+            for (final n in nodes) ...[
+              _voxlNodeBlock(n, now),
+              const SizedBox(height: 8),
+            ],
+          if (detections.isNotEmpty) ...[
+            Text('LATEST DETECTIONS', style: OutrideType.section(11)),
+            const SizedBox(height: 6),
+            for (final d in detections) _voxlDetectionRow(d, now),
+            const SizedBox(height: 8),
+          ],
+          Text(
+            'PERCEPTION DATA ONLY — NO VIDEO STREAM IN V1. DETECTIONS '
+            'ARE MODEL LABELS, NOT CONFIRMED IDENTIFICATIONS. BEARINGS '
+            'ARE ESTIMATES FROM CAMERA GEOMETRY. VIO POSITION IS '
+            'RELATIVE TO TAKEOFF, NOT GPS. CORROBORATION ASSUMES THE '
+            'DRONE LAUNCHED FROM YOUR POSITION — A FAR TAKEOFF MAKES '
+            'DETECT GEOMETRY WRONG (SEE SPEC §7.5).',
+            style: OutrideType.section(10).copyWith(height: 1.6),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// One VOXL node: sensor id + model + status pill, cameras +
+  /// tflite state from the latest STATUS, VIO pose line.
+  Widget _voxlNodeBlock(VoxlNodeState n, DateTime now) {
+    final status = n.statusAt(now);
+    final (statusLabel, statusColor) = switch (status) {
+      VoxlNodeStatus.connected => ('Connected', OutrideColors.green),
+      VoxlNodeStatus.standby => ('Standby', OutrideColors.amber),
+      VoxlNodeStatus.off => ('Off', OutrideColors.red),
+    };
+    final model = n.lastAnnounce?.model;
+    final st = n.latestStatus;
+    final pose = n.latestPose;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                model == null ? n.sensorId : '${n.sensorId} · $model',
+                style: OutrideType.rowValue(OutrideColors.onDark),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            OutrideChip(label: statusLabel, color: statusColor),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          st == null
+              ? 'NO STATUS HEARTBEAT YET.'
+              : 'CAMERAS: ${st.cameras.isEmpty ? '—' : st.cameras.join(', ')} · '
+                  'MODEL: ${st.model ?? '—'} · '
+                  'TFLITE: ${st.tfliteRunning ? 'RUNNING' : 'NOT RUNNING'}',
+          style: OutrideType.section(10).copyWith(height: 1.6),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          _voxlPoseLine(pose),
+          style: OutrideType.section(10).copyWith(height: 1.6),
+        ),
+      ],
+    );
+  }
+
+  /// VIO pose line: position relative to takeoff (never GPS), with
+  /// quality + state; FAILED poses are shown, never used.
+  String _voxlPoseLine(VoxlPoseObservation? pose) {
+    if (pose == null) return 'VIO POSE: NO POSE RECEIVED YET.';
+    if (pose.state == VoxlVioState.failed) {
+      return 'VIO FAILED — POSE NOT USABLE.';
+    }
+    final stateLabel = switch (pose.state) {
+      VoxlVioState.ok => 'OK',
+      VoxlVioState.initializing => 'INITIALIZING',
+      VoxlVioState.failed => 'FAILED',
+    };
+    final usable = pose.isUsable ? '' : ' (DEGRADED — NOT USED FOR GEOMETRY)';
+    return 'VIO RELATIVE TO TAKEOFF: X ${pose.xM.toStringAsFixed(1)} m '
+        'Y ${pose.yM.toStringAsFixed(1)} m Z ${pose.zM.toStringAsFixed(1)} m · '
+        'QUALITY ${(pose.quality * 100).round()}% · STATE $stateLabel$usable';
+  }
+
+  /// One DETECT row: `MODEL: <label> · <confidence>% · <bearing>° ·
+  /// <cam> · <age>s AGO`. Bearing is absolute when the bridge knew
+  /// the heading, else relative to the nose.
+  Widget _voxlDetectionRow(SensorObservation d, DateTime now) {
+    final age = now.difference(d.timestamp).inSeconds;
+    final conf = (d.confidence * 100).round();
+    final bearing = d.bearingDeg != null
+        ? '${d.bearingDeg!.toStringAsFixed(0)}°'
+        : (d.bearingRelDeg != null
+            ? 'REL ${d.bearingRelDeg!.toStringAsFixed(0)}° FROM NOSE'
+            : '—');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Text(
+        'MODEL: ${d.detectLabel ?? 'unknown'} · $conf% · $bearing · '
+        '${d.detectCam ?? '—'} · ${age}s AGO',
+        style: OutrideType.rowValue(OutrideColors.onDark),
+      ),
     );
   }
 

@@ -764,7 +764,7 @@ class FleetService {
           : _record!.saltB64,
       nodeId: _nodeId ?? '0000000000000000',
       callsign: callsign,
-      appVersion: '0.29.7',
+      appVersion: '0.33.0',
       hasSilvus: _hasSilvus(),
       memberCount: peers.length + 1,
       t: at.toUtc().millisecondsSinceEpoch ~/ 1000,
@@ -1335,6 +1335,18 @@ class FleetService {
         zoneLabel: obs.zoneLabel,
         sensorLat: obs.sensorLat,
         sensorLon: obs.sensorLon,
+        // DETECT fields (review fix — pre-existing v0.32.0 gap):
+        // without these a peer's shared DETECT arrived bearing-less
+        // and could never corroborate on this EUD.
+        detectLabel: obs.detectLabel,
+        bearingRelDeg: obs.bearingRelDeg,
+        detectCam: obs.detectCam,
+        // Provenance survives the hop: a peer re-sharing an
+        // untrusted LoRa report must still read UNTRUSTED on arrival,
+        // never as a trusted local sensor. (The `trust` field rides
+        // in the encrypted inner JSON via SensorProtocol.toUdpJson
+        // and is parsed back by parseUdpJson above.)
+        untrusted: obs.untrusted,
       );
       _onPeerObservation?.call(prefixedObs);
     } catch (_) {}

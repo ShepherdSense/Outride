@@ -1,21 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:outride/models/link_sample.dart';
 import 'package:outride/models/tracking.dart';
-import 'package:outride/services/offline_map_source.dart';
 import 'package:outride/services/tracker.dart';
 
 void main() {
-  test('tilesForBounds returns unique tiles, in a sane count', () {
-    final tiles = tilesForBounds(40.1, 40.0, -105.1, -105.0, 12);
-    expect(tiles.toSet().length, tiles.length);
-    expect(tiles, isNotEmpty);
-  });
-
-  test('tilesForBounds antimeridian box has no duplicates', () {
-    final tiles = tilesForBounds(10, 0, 170, -170, 4);
-    expect(tiles.toSet().length, tiles.length);
-  });
-
   test('flat zero-dip poll produces no track (maxDip guard)', () {
     // Zero dip threshold + flat poll: disturbed links exist but maxDip
     // is 0, so the old code divided by zero in scoreAt and picked an

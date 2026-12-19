@@ -1,0 +1,15 @@
+[marker]
+# Fail-closed: nothing transmits until you set enabled=true AND
+# fill in your own subnet broadcast + a real position source.
+enabled = false
+id = marker-drone1
+beacon_hz = 20
+broadcast = 192.168.1.255
+backhaul_host = 192.168.1.255
+# Optional: bind to the Wi-Fi interface IP on multi-homed companions.
+# interface_ip = 192.168.1.50
+# Position source (pick ONE; live source stale = NO_POSITION, no fallback):
+position_file = /run/outride-marker/position.json
+gpsd = false
+# static_lat = 35.0000
+# static_lon = -79.0000

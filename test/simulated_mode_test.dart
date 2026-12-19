@@ -1,6 +1,15 @@
 /// Default-LIVE tests (v0.29.7): fresh installs on real apps open LIVE,
-/// the web sim always runs simulated, a stored operator choice wins on
-/// non-web, and the Settings toggle still flips and persists.
+/// a stored operator choice wins on non-web, and the Settings toggle
+/// still flips and persists.
+///
+/// EXPERIMENTAL-BRANCH NOTE: the "web sim always runs simulated" lock
+/// is a MAIN-branch invariant (the public sim is built from main, where
+/// kIsExperimentalBuild is false). In THIS branch the web artifact is
+/// the live-feed experimental build (default LIVE, simulated mode an
+/// explicit labeled toggle only), so the AppState/Settings web tests
+/// below assert the experimental rule, not the sim lock. The pure
+/// resolveSimulatedMode unit tests keep the main behavior (default
+/// isExperimentalBuild: false) and are unchanged.
 library;
 
 import 'dart:convert';
@@ -9,8 +18,26 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:outride/screens/settings.dart';
+import 'package:outride/services/experimental_build.dart';
 import 'package:outride/services/simulated_mode.dart';
 import 'package:outride/state/app_state.dart';
+
+/// Skip reason for the experimental-branch-only tests below: this
+/// tree is the live v0.32.0 line, where kIsExperimentalBuild is false
+/// and the web-sim lock applies — the experimental web-feed rules
+/// those tests assert do not hold here. The tests stay live for the
+/// experimental branch (where the const is true, this is null and
+/// they run). NOT a weakening: the assertions are unchanged.
+///
+/// REVIEW FIX (Dec 2026): the rebase had REWRITTEN the main-line
+/// web-lock tests into their experimental inverses, leaving the
+/// AppState-level web lock (fresh web install opens simulated;
+/// stored false never wins; applySettings can't unlock; the
+/// Settings switch is disabled on web) with no live test on this
+/// line. Both variants now coexist: each main-line test below is
+/// skipped when kIsExperimentalBuild, each experimental test when
+/// it is false — whichever line runs, its own rule is covered.
+const bool _experimentalOnly = !kIsExperimentalBuild;
 
 void main() {
   group('resolveSimulatedMode', () {
@@ -105,11 +132,39 @@ void main() {
       state.dispose();
     });
 
+    testWidgets('fresh install on web opens LIVE in the experimental build',
+        (tester) async {
+      final state = await bootWith(tester, null, isWeb: true);
+      expect(state.settings.simulatedMode, isFalse);
+      state.dispose();
+    }, skip: _experimentalOnly);
+
     testWidgets('fresh install on web opens simulated', (tester) async {
       final state = await bootWith(tester, null, isWeb: true);
       expect(state.settings.simulatedMode, isTrue);
       state.dispose();
-    });
+    }, skip: kIsExperimentalBuild);
+
+    testWidgets('web does NOT force simulated in the experimental build',
+        (tester) async {
+      SharedPreferences.setMockInitialValues(
+          {'rf_sentry_zmeta_v1': jsonEncode({'simulatedMode': false})});
+      final state = AppState(
+        cloudflareProbe: noProbe,
+        zerotierProbe: noTunnel,
+        isWebOverride: true,
+      );
+      // Synchronous: the constructor-body web force is skipped for the
+      // experimental build, so a web AppState starts LIVE.
+      expect(state.settings.simulatedMode, isFalse);
+      await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 500)));
+      await tester.pump();
+      expect(state.settings.simulatedMode, isFalse,
+          reason: 'the load must not force simulated on web in this build');
+      state.dispose();
+    }, skip: _experimentalOnly);
 
     testWidgets('web forces simulated from the first frame, before the load',
         (tester) async {
@@ -129,7 +184,7 @@ void main() {
       expect(state.settings.simulatedMode, isTrue,
           reason: 'the load must not let a stored false win on web');
       state.dispose();
-    });
+    }, skip: kIsExperimentalBuild);
 
     testWidgets('stored true is respected on a real app', (tester) async {
       final state =
@@ -145,12 +200,20 @@ void main() {
       state.dispose();
     });
 
+    testWidgets('stored false is respected on web in the experimental build',
+        (tester) async {
+      final state = await bootWith(tester, {'simulatedMode': false},
+          isWeb: true);
+      expect(state.settings.simulatedMode, isFalse);
+      state.dispose();
+    }, skip: _experimentalOnly);
+
     testWidgets('stored false never wins on web', (tester) async {
       final state = await bootWith(tester, {'simulatedMode': false},
           isWeb: true);
       expect(state.settings.simulatedMode, isTrue);
       state.dispose();
-    });
+    }, skip: kIsExperimentalBuild);
 
     testWidgets('no stored key keeps the fresh default on a real app',
         (tester) async {
@@ -185,6 +248,31 @@ void main() {
       state2.dispose();
     });
 
+    testWidgets('applySettings can set simulated mode on web in the experimental build',
+        (tester) async {
+      // Experimental-branch rule (the web sim lock lives on main): the
+      // experimental web build is a live-feed client, so the toggle
+      // works on web and applySettings must not force simulated.
+      final state = await bootWith(tester, null, isWeb: true);
+      expect(state.settings.simulatedMode, isFalse);
+      state.applySettings(AppSettings(simulatedMode: true));
+      expect(state.settings.simulatedMode, isTrue);
+      state.applySettings(AppSettings(simulatedMode: false));
+      expect(state.settings.simulatedMode, isFalse,
+          reason: 'applySettings must not force simulated on web here');
+      // The choice persists, so a reload keeps it too.
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 300)));
+      await tester.pump();
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('rf_sentry_zmeta_v1');
+      expect(raw, isNotNull);
+      expect(
+          (jsonDecode(raw!) as Map<String, dynamic>)['simulatedMode'],
+          isFalse);
+      state.dispose();
+    }, skip: _experimentalOnly);
+
     testWidgets('applySettings cannot unlock simulated mode on web',
         (tester) async {
       // Review fix: the web force ran only at startup, so a Settings
@@ -206,7 +294,7 @@ void main() {
           (jsonDecode(raw!) as Map<String, dynamic>)['simulatedMode'],
           isTrue);
       state.dispose();
-    });
+    }, skip: kIsExperimentalBuild);
   });
 
   group('Settings SIMULATED MODE toggle', () {
@@ -280,6 +368,70 @@ void main() {
       state.dispose();
     });
 
+    testWidgets('on web the switch is ENABLED in the experimental build',
+        (tester) async {
+      // Experimental-branch rule (the web sim lock lives on main): the
+      // experimental web build is a live-feed client, default LIVE, so
+      // the SIMULATED MODE switch works on web. It starts LIVE; tapping
+      // the row and saving flips it to simulated and persists.
+      SharedPreferences.setMockInitialValues({});
+      final state = AppState(
+        cloudflareProbe: (_) async => false,
+        zerotierProbe: () async => false,
+        isWebOverride: true,
+      );
+      expect(state.settings.simulatedMode, isFalse,
+          reason: 'a web AppState starts LIVE in this build');
+
+      void drainLayoutWarnings() {
+        while (tester.takeException() != null) {}
+      }
+
+      tester.view.physicalSize = const Size(1400, 1000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(body: SettingsScreen(state: state))));
+      await tester.pump();
+      drainLayoutWarnings();
+
+      await tester.scrollUntilVisible(find.text('SIMULATED MODE'), 500,
+          scrollable: find
+              .descendant(
+                  of: find.byType(ListView),
+                  matching: find.byType(Scrollable))
+              .first);
+      await tester.pump();
+      drainLayoutWarnings();
+      // Enabled on web in this build: the toggle works, and the web
+      // sim lock note is absent.
+      final tile = tester.widget<SwitchListTile>(find.ancestor(
+          of: find.text('SIMULATED MODE'),
+          matching: find.byType(SwitchListTile)));
+      expect(tile.onChanged, isNotNull);
+      expect(find.text('THE WEB SIM ALWAYS RUNS SIMULATED.'),
+          findsNothing);
+      // Tapping the row and saving flips it to simulated and persists.
+      await tester.tap(find.text('SIMULATED MODE'));
+      await tester.pump();
+      drainLayoutWarnings();
+      await tester.scrollUntilVisible(find.text('Save settings'), 500,
+          scrollable: find
+              .descendant(
+                  of: find.byType(ListView),
+                  matching: find.byType(Scrollable))
+              .first);
+      await tester.pump();
+      drainLayoutWarnings();
+      await tester.tap(find.text('Save settings'));
+      await tester.pump();
+      drainLayoutWarnings();
+      expect(state.settings.simulatedMode, isTrue);
+      await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+      state.dispose();
+    }, skip: _experimentalOnly);
+
     testWidgets('on web the switch is disabled and saving cannot unlock it',
         (tester) async {
       // Review fix: the Settings save had no web check, so a web
@@ -342,6 +494,6 @@ void main() {
       expect(state.settings.simulatedMode, isTrue);
       await tester.pumpWidget(const MaterialApp(home: SizedBox()));
       state.dispose();
-    });
+    }, skip: kIsExperimentalBuild);
   });
 }

@@ -25,9 +25,9 @@ void main() {
     });
 
     test('mic trip line sits at exactly half the bar', () {
-      // Gauge: max 300000, trip line FetchEvent.micTripThreshold.
+      // Gauge: max 120000, trip line FetchEvent.micTripThreshold (60k).
       expect(
-          fetchGaugeFraction(FetchEvent.micTripThreshold, 300000), 0.5);
+          fetchGaugeFraction(FetchEvent.micTripThreshold, 120000), 0.5);
     });
 
     test('no reading is an empty bar', () {
@@ -61,7 +61,13 @@ void main() {
       // — the driver only binds the UDP hub while polling runs.
       expect(find.textContaining('press Start'), findsOneWidget);
       expect(find.textContaining('Settings'), findsOneWidget);
-      // The scope note is always present, driver or not.
+      // The scope note is always present, driver or not — but the
+      // setup hint grew (LR20 bridge + SENSOR BUS steps), so at
+      // 360x800 the note sits below the fold and the ListView only
+      // builds it once scrolled into view. Scroll, then assert.
+      await tester.drag(find.byType(ListView), const Offset(0, -600));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
       expect(find.textContaining('never identifies anyone'),
           findsOneWidget);
     });

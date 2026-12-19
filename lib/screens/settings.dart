@@ -4,25 +4,25 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
-import '../services/discovery.dart';
 import '../services/adaptive_baseline.dart';
 import '../services/cloudflare_auto.dart';
 import '../services/zmeta_pairing.dart' show zmetaParseTarget;
 import '../services/build_age.dart';
 import '../services/experimental_build.dart';
 import '../services/experimental_sensors.dart';
-import '../services/radio_driver.dart';
 import '../services/recorder.dart';
-import '../services/tile_pack.dart';
-import '../services/web_tile_loader.dart';
+import '../services/maplibre_offline.dart';
+import '../widgets/maplibre_basemap.dart';
+import '../experimental/livekit/livekit_trial_tile.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
 import 'fleet_screen.dart';
-import 'offline_maps_screen.dart';
+import 'radios_networks_screen.dart';
 import 'zmeta_join_dialog.dart';
 
-/// Settings: radio manager (multi-driver), detector tuning, Wi-Fi
-/// sensing, mode toggles, and LAN radio discovery. Dark mode only.
+/// Settings: detector tuning, Wi-Fi sensing, mode toggles. Radios
+/// and network connections live in Sensors now (Radios & Networks).
+/// Dark mode only.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, required this.state});
 
@@ -33,14 +33,11 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  late final TextEditingController _subnet;
   late final TextEditingController _interval;
   late final TextEditingController _threshold;
   late final TextEditingController _wifiThreshold;
   late final TextEditingController _confirm;
   late final TextEditingController _window;
-  late final TextEditingController _newAddress;
-  late final TextEditingController _newLabel;
   late final TextEditingController _zmetaHost;
   late final TextEditingController _zmetaPort;
   late final TextEditingController _zmetaPlatform;
@@ -96,6 +93,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late bool _cotEmitEnabled;
   late bool _cotEmitUseMulticast;
   late bool _cotListenEnabled;
+  late bool _aryaosEnabled;
+  late bool _sparrowEnabled;
+  late bool _airspaceEnabled;
+  late bool _remoteIdSentinelEnabled;
+  late bool _adosEnabled;
+  late final TextEditingController _adosHost;
+  late bool _mayaraEnabled;
+  late final TextEditingController _mayaraHost;
+  final TextEditingController _adosApiKey = TextEditingController();
+  final TextEditingController _arcgisApiKey = TextEditingController();
   late bool _camera;
   late final TextEditingController _friendlySerials;
   late final TextEditingController _droneEoUrl;
@@ -109,12 +116,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late bool _fetchVoiceMuted;
   late double _fetchVoiceRate;
   late bool _fetchNotificationsEnabled;
-  late String _tileSourceId;
   late String _droneStreamSource;
   late bool _autoConnectSilvusUsb;
   late bool _sdrAutoStation;
   late bool _calibDegraded;
-  String _newDriverId = 'silvus';
 
   /// Last-seen calibration state: AppState notifies on every poll, so
   /// the listener only rebuilds when the calibration state actually
@@ -178,16 +183,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  bool _scanning = false;
-  double _scanProgress = 0;
-  List<DiscoveredRadio> _found = [];
-  String? _scanError;
 
   /// Settings help tile (v0.29.2): collapsed by default. Every
   /// explanatory paragraph that used to sit inline on this screen
   /// lives here instead — nothing deleted, just minimized. Rows keep
   /// at most a short one-line desc; the longer copy is below.
   bool _helpExpanded = false;
+  bool _livekitEnabled = false; // EXPERIMENTAL trial, default OFF
+  final _livekitUrl = TextEditingController(text: 'ws://127.0.0.1:7880');
+  final _livekitToken = TextEditingController();
+  final _livekitE2ee = TextEditingController();
+  String _livekitNote = '';
+  bool _livekitTouched = false;
 
   /// (Heading, full explanation) pairs for the help tile. The text
   /// is the original inline copy, verbatim.
@@ -245,8 +252,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'MATCH PHONE-VISIBLE WI-FI / BLE OBSERVATIONS AGAINST A SIGNATURE CATALOG. EVERY MATCH IS A HYPOTHESIS — NOT IDENTITY. USER-ADDED ENTRIES COME FROM device_signatures.json IN THE APP DOCUMENTS DIRECTORY AND ARE LABELED USER-ADDED. DEFAULT OFF. MISSING device_signatures.json MEANS BUILT-IN ONLY — THAT IS NORMAL, NOT AN ERROR.'
     ),
     (
-      'Offline map packs',
-      'DOWNLOAD A MAP BEFORE YOU LEAVE WI-FI — STATE PACKS (ONE TAP PER STATE, ZOOM 0–12) AND AREA PACKS (AROUND THE SEARCH AREA, UP TO ZOOM 16). THE FIELD MAP RENDERS FROM THE PACK WITH NO CONNECTIVITY. TILES: USGS NATIONAL MAP (U.S. PUBLIC DOMAIN). ON WEB, PACKS CANNOT BE DOWNLOADED — THE MAP LOADS USGS TILES LIVE WHEN ONLINE INSTEAD (TOPO BY DEFAULT; HELD IN MEMORY ONLY, NEVER STORED ON DISK).'
+      'Offline map — MapLibre',
+      'WITH INTERNET + GPS THE CURRENT AREA AUTO-DOWNLOADS (USGS SATELLITE + TOPO WITH HILLSHADE, ZOOM 10–16) FOR OFFLINE USE. STATUS SHOWS SAVED ONLY AFTER BOTH COMPLETE.'
     ),
     (
       'Record & replay',
@@ -311,15 +318,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     final s = widget.state.settings;
-    _subnet = TextEditingController(text: s.subnet);
     _interval = TextEditingController(text: s.pollInterval.toString());
     _threshold = TextEditingController(text: s.dipThreshold.toString());
     _wifiThreshold =
         TextEditingController(text: s.wifiDipThresholdDb.toString());
     _confirm = TextEditingController(text: s.confirmPolls.toString());
     _window = TextEditingController(text: s.baselineWindow.toString());
-    _newAddress = TextEditingController();
-    _newLabel = TextEditingController();
     _zmetaHost = TextEditingController(text: s.zmetaHost);
     _zmetaPort = TextEditingController(text: s.zmetaPort.toString());
     _zmetaPlatform = TextEditingController(text: s.zmetaPlatformId);
@@ -344,7 +348,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _cotEmitEnabled = s.cotEmitEnabled;
     _cotEmitUseMulticast = s.cotEmitUseMulticast;
     _cotListenEnabled = s.cotListenEnabled;
+    _aryaosEnabled = s.aryaosEnabled;
+    _sparrowEnabled = s.sparrowEnabled;
+    _airspaceEnabled = s.airspaceEnabled;
+    _remoteIdSentinelEnabled = s.remoteIdSentinelEnabled;
+    _adosEnabled = s.adosEnabled;
+    _adosHost = TextEditingController(text: s.adosHost);
+    _mayaraEnabled = s.mayaraEnabled;
+    _mayaraHost = TextEditingController(text: s.mayaraHost);
     _autoConnectSilvusUsb = s.autoConnectSilvusUsb;
+    unawaited(() async {
+      final en = await LiveKitTrialConfig.enabled();
+      final url = await LiveKitTrialConfig.url();
+      if (!mounted || _livekitTouched) return;
+      setState(() { _livekitEnabled = en; _livekitUrl.text = url; });
+    }());
     _sdrAutoStation = s.sdrAutoStation;
     _cotTakHost = TextEditingController(text: s.cotTakHost);
     _cotTakPort = TextEditingController(text: s.cotTakPort.toString());
@@ -366,16 +384,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _fetchVoiceMuted = widget.state.fetchVoiceMuted;
     _fetchVoiceRate = widget.state.fetchVoiceRate;
     _fetchNotificationsEnabled = widget.state.fetchNotificationsEnabled;
-    // On web the stored id is normalized to the EFFECTIVE source
-    // (v0.29.4): a stored OSM selection renders as USGS Topo on
-    // web, so the dropdown must open on Topo — showing OSM while
-    // the map painted Topo was the disagreement. Saving then
-    // persists the honest value. Uses the shared helper so the
-    // dropdown and the loader can never drift apart again.
-    _tileSourceId = effectiveTileSourceIdFor(
-      storedId: s.tileSourceId,
-      isWeb: kIsWeb,
-    );
+    // Key field stays blank (secure storage; blank = keep).
     _droneEoUrl = TextEditingController(text: s.droneEoUrl);
     _droneIrUrl = TextEditingController(text: s.droneIrUrl);
     _droneCloudEoUrl = TextEditingController(text: s.droneCloudEoUrl);
@@ -414,14 +423,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
-    _subnet.dispose();
     _interval.dispose();
     _threshold.dispose();
     _wifiThreshold.dispose();
     _confirm.dispose();
     _window.dispose();
-    _newAddress.dispose();
-    _newLabel.dispose();
     _zmetaHost.dispose();
     _zmetaPort.dispose();
     _zmetaPlatform.dispose();
@@ -451,6 +457,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _cotListenMulticastGroup.dispose();
     _cotListenMulticastPort.dispose();
     _cotListenWindowSeconds.dispose();
+    _adosHost.dispose();
+    _adosApiKey.dispose();
+    _arcgisApiKey.dispose();
+    _mayaraHost.dispose();
     widget.state.removeListener(_onAppStateChanged);
     super.dispose();
   }
@@ -539,11 +549,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     final s = AppSettings(
-      subnet: _subnet.text.trim(),
+      subnet: widget.state.settings.subnet,
       pollInterval:
           (double.tryParse(_interval.text.trim()) ?? 0.25).clamp(0.1, 60.0),
-      dipThreshold:
-          double.tryParse(_threshold.text.trim()) ?? widget.state.settings.dipThreshold,
+      dipThreshold: (double.tryParse(_threshold.text.trim()) ??
+              widget.state.settings.dipThreshold)
+          .clamp(3.0, 12.0),
       wifiDipThresholdDb:
           (double.tryParse(_wifiThreshold.text.trim()) ??
                   widget.state.settings.wifiDipThresholdDb)
@@ -551,8 +562,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       confirmPolls:
           (int.tryParse(_confirm.text.trim()) ?? widget.state.settings.confirmPolls)
               .clamp(1, 5),
-      baselineWindow:
-          int.tryParse(_window.text.trim()) ?? widget.state.settings.baselineWindow,
+      baselineWindow: (int.tryParse(_window.text.trim()) ??
+              widget.state.settings.baselineWindow)
+          .clamp(30, 600),
       simulatedMode: _simulated,
       autoConnectSilvusUsb: _autoConnectSilvusUsb,
       zmetaEnabled: _zmetaEnabled,
@@ -604,6 +616,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           (double.tryParse(_cotAirTypeThreshold.text.trim()) ?? 0.5)
               .clamp(0.0, 1.0),
       cotListenEnabled: _cotListenEnabled,
+      aryaosEnabled: _aryaosEnabled,
+      sparrowEnabled: _sparrowEnabled,
+      airspaceEnabled: _airspaceEnabled,
+      remoteIdSentinelEnabled: _remoteIdSentinelEnabled,
+      adosEnabled: _adosEnabled,
+      adosHost: _adosHost.text.trim(),
+      mayaraEnabled: _mayaraEnabled,
+      mayaraHost: _mayaraHost.text.trim(),
       cotListenMulticastGroup: _cotListenMulticastGroup.text.trim().isEmpty
           ? '239.2.3.1'
           : _cotListenMulticastGroup.text.trim(),
@@ -621,7 +641,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       remoteIdEnabled: _remoteIdEnabled,
       phoneTierEnabled: _phoneTierEnabled,
       deviceSignaturesEnabled: _deviceSignaturesEnabled,
-      tileSourceId: _tileSourceId,
+      arcgisApiKey: _arcgisApiKey.text.trim(),
       droneEoUrl: _droneEoUrl.text.trim().isEmpty
           ? 'rtsp://192.168.42.10:5554/subject'
           : _droneEoUrl.text.trim(),
@@ -654,6 +674,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       sdrAutoStation: _sdrAutoStation,
     );
     widget.state.applySettings(s);
+    if (_adosApiKey.text.trim().isNotEmpty) {
+      unawaited(widget.state.setAdosApiKey(_adosApiKey.text));
+      _adosApiKey.clear();
+    }
     final cam = widget.state.cameraSettings;
     cam.webhookPort =
         (int.tryParse(_camPort.text.trim()) ?? 49162).clamp(1024, 65535);
@@ -748,68 +772,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _addRadio() async {
-    final type = driverTypes.firstWhere((t) => t.id == _newDriverId);
-    if (!type.implemented) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('${type.label} telemetry not yet implemented')),
-      );
-      return;
-    }
-    final address = _newAddress.text.trim();
-    if (address.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter the radio address (IP)')),
-      );
-      return;
-    }
-    await widget.state.addRadio(RadioConfig(
-      driverId: _newDriverId,
-      address: address,
-      label: _newLabel.text.trim(),
-      pollInterval:
-          (double.tryParse(_interval.text.trim()) ?? 0.25).clamp(0.1, 60.0),
-    ));
-    _newAddress.clear();
-    _newLabel.clear();
-    if (mounted) setState(() {});
-  }
 
-  Future<void> _scan() async {
-    setState(() {
-      _scanning = true;
-      _scanProgress = 0;
-      _found = [];
-      _scanError = null;
-    });
-    try {
-      final silvus = await RadioDiscovery.scanSubnet(
-        _subnet.text.trim(),
-        onProgress: (done, total) {
-          if (mounted) {
-            // First half of the bar: Silvus HTTP scan.
-            setState(() => _scanProgress =
-                total == 0 ? 0 : (done / total) * 0.5);
-          }
-        },
-      );
-      final mesh = await RadioDiscovery.scanMeshtastic(
-        _subnet.text.trim(),
-        onProgress: (done, total) {
-          if (mounted) {
-            // Second half: Meshtastic TCP-4403 scan.
-            setState(() => _scanProgress =
-                0.5 + (total == 0 ? 0 : (done / total) * 0.5));
-          }
-        },
-      );
-      if (mounted) setState(() => _found = [...silvus, ...mesh]);
-    } catch (e) {
-      if (mounted) setState(() => _scanError = 'Scan failed: $e');
-    } finally {
-      if (mounted) setState(() => _scanning = false);
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -818,7 +781,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       children: [
         // EXPERIMENTAL BUILD — UNTESTED (branch-only, non-dismissible,
         // always at the top, never gated by the Experimental sensors
-        // toggle below). The live release is v0.29.7.
+        // toggle below). v0.32.0 is the version under development,
+        // not the live release.
         if (kIsExperimentalBuild) ...[
           Container(
             padding: const EdgeInsets.all(14),
@@ -864,82 +828,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 12),
         ],
-        _section('Radios', [
-          for (int i = 0;
-              i < widget.state.radioConfigs.length;
-              i++)
-            _radioRow(i),
-          if (widget.state.radioConfigs.isEmpty)
-            Text('NO RADIOS CONFIGURED.',
-                style: OutrideType.section(10)
-                    .copyWith(color: OutrideColors.muted)),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  initialValue: _newDriverId,
-                  // The driver list has very long labels (e.g. 'SDR
-                  // (Pluto / USRP / RTL-SDR / HackRF…)'). Without
-                  // isExpanded the button sizes itself to the widest
-                  // menu item and overflows this Row on phone widths
-                  // (465 px at 360 px in test; 254 px on the
-                  // reporter's phone). isExpanded makes the button
-                  // take its flexed share instead — same pattern as
-                  // the session-template dropdown in bench_screen.
-                  isExpanded: true,
-                  dropdownColor: OutrideColors.surface2,
-                  style: OutrideType.rowValue(OutrideColors.onDark),
-                  decoration: const InputDecoration(
-                      labelText: 'DRIVER'),
-                  items: [
-                    for (final t in driverTypes)
-                      DropdownMenuItem(
-                        value: t.id,
-                        child: Text(
-                            '${t.label}${t.implemented ? '' : ' (SOON)'}'),
-                      ),
-                  ],
-                  onChanged: (v) => setState(() {
-                    _newDriverId = v ?? 'silvus';
-                    // The SDR bridge talks to this app on UDP; prefill
-                    // the listen endpoint so it is one tap, not a guess.
-                    if (_newDriverId == 'sdr' &&
-                        _newAddress.text.trim().isEmpty) {
-                      _newAddress.text = '127.0.0.1:49161';
-                    }
-                    // KrakenSDR web UI default.
-                    if (_newDriverId == 'kraken' &&
-                        _newAddress.text.trim().isEmpty) {
-                      _newAddress.text = '127.0.0.1:8081';
-                    }
-                  }),
-                ),
+        _section('Radios & networks', [
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading:
+                const Icon(Icons.router, color: OutrideColors.purple),
+            title: Text('RADIOS & NETWORKS',
+                style: OutrideType.rowValue(OutrideColors.onDark)),
+            subtitle: Text(
+                'RADIOS AND NETWORK CONNECTIONS NOW LIVE IN SENSORS.',
+                style: OutrideType.section(10)),
+            trailing: const Icon(Icons.chevron_right,
+                color: OutrideColors.faint, size: 20),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) =>
+                    RadiosNetworksScreen(state: widget.state),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 2,
-                child: _field(
-                    _newAddress, 'Address (IP)', 'e.g. 172.17.97.182'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                flex: 2,
-                child: _field(
-                    _newLabel, 'Label (optional)', 'e.g. North ridge'),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: ElevatedButton(
-                  onPressed: _addRadio,
-                  child: const Text('Add radio'),
-                ),
-              ),
-            ],
+            ),
           ),
         ]),
         _section('Detector', [
@@ -1138,46 +1045,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 setState(() => _deviceSignaturesEnabled = v),
           ),
           const SizedBox(height: 10),
-          DropdownButtonFormField<String>(
-            // The value is the EFFECTIVE source (v0.29.4): on web
-            // a stored OSM selection resolves to USGS Topo, and
-            // OSM is not offered at all there — the loader never
-            // fetches it, so listing it would show a source the
-            // map cannot render. Options come from the shared
-            // helper so the dropdown and the loader can never
-            // drift apart again.
-            // isExpanded: the longest tile-source label is wider
-            // than the panel, and without it the button sizes
-            // itself to the widest menu item and overflows this
-            // full-width field by 12 px at 360 px (same root cause
-            // as the Radios driver dropdown, fixed 2026-11-23).
-            isExpanded: true,
-            initialValue: tileSourceOptionsFor(isWeb: kIsWeb)
-                    .any((s) => s.id == _tileSourceId)
-                ? _tileSourceId
-                : widget.state.effectiveTileSource.id,
-            dropdownColor: OutrideColors.surface2,
-            style: OutrideType.rowValue(OutrideColors.onDark),
-            decoration: const InputDecoration(
-                labelText: 'OFFLINE MAP TILE SOURCE (KEYLESS ONLY)'),
-            items: [
-              for (final s in tileSourceOptionsFor(isWeb: kIsWeb))
-                DropdownMenuItem(
-                  value: s.id,
-                  child: Text(s.displayName),
-                ),
-            ],
-            onChanged: (v) =>
-                setState(() => _tileSourceId = v ?? 'osm_standard'),
-          ),
-          if (kIsWeb) ...[
-            const SizedBox(height: 4),
-            Text(
-              'ON WEB THE MAP SHOWS THE EFFECTIVE SOURCE — '
-              'OPENSTREETMAP IS NOT FETCHED ON WEB (USGS ONLY).',
-              style: OutrideType.section(10).copyWith(height: 1.6),
+          ValueListenableBuilder<BasemapKind>(
+            valueListenable: basemapKind,
+            builder: (context, kind, _) => SegmentedButton<BasemapKind>(
+              segments: const [
+                ButtonSegment(value: BasemapKind.satellite, label: Text('SATELLITE')),
+                ButtonSegment(value: BasemapKind.topo, label: Text('TOPO')),
+              ],
+              selected: {kind},
+              onSelectionChanged: (v) => basemapKind.value = v.first,
             ),
-          ],
+          ),
+          const SizedBox(height: 4),
+          Text('MAPLIBRE · USGS IMAGERY / USGS TOPO + HILLSHADE (DEM). '
+              'CURRENT AREA AUTO-DOWNLOADS FOR OFFLINE USE WHEN ONLINE.',
+              style: OutrideType.section(10).copyWith(height: 1.6)),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _arcgisApiKey,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'ARCGIS API KEY (OPTIONAL, OFF BY DEFAULT)',
+              helperText: 'Optional: elevation/geocoding/routing only. '
+                  'Map is MapLibre + USGS, no key needed.',
+            ),
+          ),
+          const SizedBox(height: 10),
+          ArcGisToolsPanel(state: widget.state),
           const SizedBox(height: 10),
           Text(
             'CATALOG: ${widget.state.deviceSignatures.builtIn.length} '
@@ -1209,44 +1103,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: const Text('RELOAD USER SIGNATURES'),
           ),
         ]),
-        _section('Offline map packs — EXPERIMENTAL', [
-          ListenableBuilder(
-            // Both notifiers: pack changes and web-loader counts
-            // (tiles loaded this session) must repaint this row.
-            listenable: Listenable.merge(
-                [widget.state.tilePacks, widget.state.webTiles]),
-            builder: (context, _) {
-              final packs = widget.state.tilePacks.packs;
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    widget.state.tilePacks.supported
-                        ? '${packs.length} PACK${packs.length == 1 ? '' : 'S'} · '
-                            '${formatBytes(widget.state.tilePacks.totalBytes)} ON DISK'
-                        : 'WEB LIVE TILES — ${widget.state.webTiles.source.displayName.toUpperCase()} · '
-                            '${widget.state.webTiles.tilesLoaded} LOADED THIS SESSION · '
-                            'HELD IN MEMORY ONLY. PACKS ARE NOT AVAILABLE ON WEB.',
-                    style: OutrideType.rowValue(
-                        widget.state.tilePacks.supported
-                            ? OutrideColors.green
-                            : widget.state.webTiles.tilesLoaded > 0
-                                ? OutrideColors.green
-                                : OutrideColors.amber),
-                  ),
-                  const SizedBox(height: 10),
-                  OutlinedButton(
-                    onPressed: () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) =>
-                            OfflineMapsScreen(state: widget.state),
-                      ),
-                    ),
-                    child: const Text('MANAGE OFFLINE MAP PACKS'),
-                  ),
-                ],
-              );
-            },
+        _section('Offline map — MapLibre', [
+          ValueListenableBuilder<MapOfflineState>(
+            valueListenable: MapLibreOffline.instance.state,
+            builder: (context, st, _) => Text(
+              MapLibreOffline.instance.label,
+              style: OutrideType.rowValue(st == MapOfflineState.saved ? OutrideColors.green : st == MapOfflineState.failed ? OutrideColors.red : OutrideColors.muted),
+            ),
           ),
         ]),
         _section('Record & replay', [
@@ -1327,7 +1190,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               unawaited(widget.state.setCotListenEnabled(v));
             },
           ),
-          if (_cotListenEnabled) ...[
+          if (_cotListenEnabled || _aryaosEnabled) ...[
             const SizedBox(height: 10),
             Text(
               'RX-ONLY — LISTENS ON '
@@ -1357,6 +1220,134 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _field(_cotCoincidenceRadius, 'Coincidence radius (meters)',
                 'e.g. 50 (5–500)',
                 numeric: true),
+          ],
+          SwitchListTile(
+            title: Text('ARYAOS COOPERATIVE TRACKS (EXPERIMENTAL)',
+                style: OutrideType.rowValue(OutrideColors.onDark)),
+            subtitle: Text(
+              'ADS-B / AIS / REMOTE ID / DRONEID TRACKS FROM AN '
+              'ARYAOS GATEWAY, AS COT ON THE LISTEN GROUP ABOVE '
+              '(RX-ONLY). COOPERATIVE BROADCASTS ONLY — AN '
+              'RF-SILENT DRONE EMITS NONE OF THESE. CORROBORATION '
+              'ONLY, NEVER A DETECTION. DEFAULT OFF.',
+              style: OutrideType.section(10).copyWith(height: 1.6),
+            ),
+            value: _aryaosEnabled,
+            onChanged: (v) {
+              setState(() => _aryaosEnabled = v);
+              unawaited(widget.state.setAryaosEnabled(v));
+            },
+          ),
+          SwitchListTile(
+            title: Text('SPARROW DRONEID TRACKS (EXPERIMENTAL)',
+                style: OutrideType.rowValue(OutrideColors.onDark)),
+            subtitle: Text(
+              'REMOTE ID / DJI DRONEID TRACKS A SPARROW RECEIVER '
+              'REPUBLISHES AS COT ON THE LISTEN GROUP (RX-ONLY). '
+              'ENABLE TAK MULTICAST OUTPUT IN DRONEID SETTINGS. '
+              'COOPERATIVE BROADCASTS ONLY — CORROBORATION ONLY, '
+              'NEVER A DETECTION. DEFAULT OFF.',
+              style: OutrideType.section(10).copyWith(height: 1.6),
+            ),
+            value: _sparrowEnabled,
+            onChanged: (v) {
+              setState(() => _sparrowEnabled = v);
+              unawaited(widget.state.setSparrowEnabled(v));
+            },
+          ),
+          SwitchListTile(
+            title: Text('AIRSPACE REMOTE ID DONGLE (EXPERIMENTAL)',
+                style: OutrideType.rowValue(OutrideColors.onDark)),
+            subtitle: Text(
+              'COOPERATIVE TRACKS FROM THE AIRSPACE SERIAL BRIDGE '
+              'ON UDP 49160 (RX-ONLY). BROADCASTS ONLY — AN '
+              'RF-SILENT DRONE EMITS NONE. CORROBORATION ONLY. '
+              'DEFAULT OFF.',
+              style: OutrideType.section(10).copyWith(height: 1.6),
+            ),
+            value: _airspaceEnabled,
+            onChanged: (v) {
+              setState(() => _airspaceEnabled = v);
+              unawaited(widget.state.setAirspaceEnabled(v));
+            },
+          ),
+          SwitchListTile(
+            title: Text('REMOTE ID SENTINEL GRADING (EXPERIMENTAL)',
+                style: OutrideType.rowValue(OutrideColors.onDark)),
+            subtitle: Text(
+              'COOPERATIVE TRACKS + ADVISORY SPOOF GRADING FROM '
+              'THE REMOTEID-SENTINEL SIDECAR BRIDGE ON UDP 49160. '
+              'FLAGGED CLAIMS EARN NO CORROBORATION; NOTHING IS '
+              'DOWNGRADED. DEFAULT OFF.',
+              style: OutrideType.section(10).copyWith(height: 1.6),
+            ),
+            value: _remoteIdSentinelEnabled,
+            onChanged: (v) {
+              setState(() => _remoteIdSentinelEnabled = v);
+              unawaited(
+                  widget.state.setRemoteIdSentinelEnabled(v));
+            },
+          ),
+          SwitchListTile(
+            title: Text('ALTNAUTICA ADOS (EXPERIMENTAL)',
+                style: OutrideType.rowValue(OutrideColors.onDark)),
+            subtitle: Text(
+              'READ-ONLY HTTP POLL OF ADOS TELEMETRY + VISION '
+              'DETECTIONS (GET ONLY — OUTRIDE NEVER TASKS THE '
+              'DRONE). CORROBORATION ONLY. THE PAIRING KEY IS '
+              'COMMAND-CAPABLE UPSTREAM; STORED IN SECURE STORAGE, '
+              'SENT OVER PLAIN HTTP ON THE LAN. DEFAULT OFF.',
+              style: OutrideType.section(10).copyWith(height: 1.6),
+            ),
+            value: _adosEnabled,
+            onChanged: (v) {
+              setState(() => _adosEnabled = v);
+              unawaited(widget.state.setAdosEnabled(v));
+            },
+          ),
+          if (_adosEnabled) ...[
+            const SizedBox(height: 10),
+            _field(_adosHost, 'ADOS host (host or host:port)',
+                'e.g. 192.168.4.1:8080'),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _adosApiKey,
+              obscureText: true,
+              style: OutrideType.rowValue(OutrideColors.onDark),
+              decoration: const InputDecoration(
+                labelText: 'ADOS PAIRING KEY (SECURE STORAGE)',
+                hintText: 'paste key + Enter; empty + Enter deletes',
+              ),
+              onSubmitted: (v) {
+                unawaited(widget.state.setAdosApiKey(v));
+                _adosApiKey.clear();
+              },
+            ),
+          ],
+          SwitchListTile(
+            title: Text('MAYARA MARINE RADAR (EXPERIMENTAL)',
+                style: OutrideType.rowValue(OutrideColors.onDark)),
+            subtitle: Text(
+              'READ-ONLY HTTP POLL OF MAYARA ARPA TARGETS '
+              '(GET ONLY — OUTRIDE NEVER CONTROLS OR TRANSMITS '
+              'THROUGH THE RADAR). CORROBORATION ONLY; A TRACK '
+              'WITH NO MATCHING AIS IDENTITY IS A DARK CANDIDATE, '
+              'NOT AN IDENTIFICATION. NEEDS MAYARA-SERVER '
+              '(--targets arpa) + A SUPPORTED MARINE RADAR. '
+              'SIMULATED MODE SYNTHESIZES LABELED TRACKS. '
+              'DEFAULT OFF. NOT HARDWARE-VERIFIED.',
+              style: OutrideType.section(10).copyWith(height: 1.6),
+            ),
+            value: _mayaraEnabled,
+            onChanged: (v) {
+              setState(() => _mayaraEnabled = v);
+              unawaited(widget.state.setMayaraEnabled(v));
+            },
+          ),
+          if (_mayaraEnabled) ...[
+            const SizedBox(height: 10),
+            _field(_mayaraHost, 'Mayara host (host or host:port)',
+                'e.g. 192.168.1.20:6502'),
           ],
         ]),
         _section('Drones — friendly fleet & Remote ID', [
@@ -1764,47 +1755,85 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
         ]),
-        _section('Find radios on LAN', [
-          _field(_subnet, 'Discovery subnet (CIDR)', 'e.g. 172.17.97.0/24'),
-          const SizedBox(height: 10),
-          ElevatedButton(
-            onPressed: _scanning ? null : _scan,
-            child: Text(_scanning ? 'Scanning…' : 'Scan subnet'),
-          ),
-          if (_scanning) ...[
-            const SizedBox(height: 8),
-            LinearProgressIndicator(value: _scanProgress),
-          ],
-          if (_scanError != null) ...[
-            const SizedBox(height: 8),
-            Text(_scanError!,
-                style: const TextStyle(color: OutrideColors.red)),
-          ],
-          for (final r in _found)
-            ListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.router, color: OutrideColors.blue),
-              title: Text(r.label, style: OutrideType.rowValue(OutrideColors.onDark)),
-              subtitle: Text(
-                  'TAP TO ADD AS ${r.driverId.toUpperCase()} RADIO',
-                  style: OutrideType.section(10)),
-              onTap: () async {
-                await widget.state.addRadio(RadioConfig(
-                  driverId: r.driverId,
-                  address: r.ip,
-                  label: r.label,
-                  pollInterval: (double.tryParse(_interval.text.trim()) ?? 0.25)
-                      .clamp(0.1, 60.0),
-                ));
-                if (mounted) setState(() {});
-              },
-            ),
-          if (!_scanning && _found.isEmpty && _scanError == null)
-            Text(
-              'NO SCAN YET. RADIOS MUST BE ON THIS SUBNET AND REACHABLE OVER HTTP.',
+        _section('LiveKit team comms — EXPERIMENTAL', [
+          SwitchListTile(
+            title: Text('LIVEKIT TRIAL (LAN ONLY)',
+                style: OutrideType.rowValue(OutrideColors.onDark)),
+            subtitle: Text(
+              'SELF-HOSTED TEAM VOICE/VIDEO ON YOUR LAN. DEFAULT OFF. '
+              'NO CLOUD — NON-LAN URLS ARE REFUSED. DETERMINISTIC '
+              'ENGINE STAYS IN CHARGE; NO LLM.',
               style: OutrideType.section(10).copyWith(height: 1.6),
             ),
+            value: _livekitEnabled,
+            onChanged: (v) async {
+              _livekitTouched = true;
+              await LiveKitTrialConfig.setEnabled(v);
+              if (mounted) setState(() => _livekitEnabled = v);
+            },
+          ),
+          if (_livekitEnabled) ...[
+            TextField(
+              controller: _livekitUrl,
+              decoration: const InputDecoration(
+                  labelText: 'Server URL (ws://LAN-IP:7880)'),
+            ),
+            TextField(
+              controller: _livekitToken,
+              obscureText: true,
+              decoration: const InputDecoration(
+                  labelText: 'Join token (minted on host; blank = keep saved)'),
+            ),
+            TextField(
+              controller: _livekitE2ee,
+              obscureText: true,
+              decoration: const InputDecoration(
+                  labelText: 'E2EE shared key (blank = keep saved)'),
+            ),
+            const SizedBox(height: 6),
+            ElevatedButton(
+              onPressed: () async {
+                final url = _livekitUrl.text.trim();
+                if (!LiveKitTrialConfig.isLanUrl(url)) {
+                  setState(() => _livekitNote =
+                      'Refused: not a LAN/loopback ws:// URL.');
+                  return;
+                }
+                if (_livekitE2ee.text.trim().isNotEmpty &&
+                    !LiveKitTrialConfig.validE2eeKey(
+                        _livekitE2ee.text.trim())) {
+                  setState(() => _livekitNote =
+                      'Refused: E2EE key too weak (16+ chars, no placeholder).');
+                  return;
+                }
+                await LiveKitTrialConfig.setUrl(url);
+                await LiveKitTrialConfig.setSecrets(
+                    token: _livekitToken.text,
+                    e2eeKey: _livekitE2ee.text);
+                _livekitToken.clear();
+                _livekitE2ee.clear();
+                if (mounted) {
+                  setState(() => _livekitNote =
+                      'Saved. Token/key in secure storage.');
+                }
+              },
+              child: const Text('Save LiveKit trial settings'),
+            ),
+            TextButton(
+              onPressed: () async {
+                await LiveKitTrialConfig.clearSecrets();
+                if (mounted) {
+                  setState(() => _livekitNote = 'Saved token/key cleared.');
+                }
+              },
+              child: const Text('Clear saved token/key'),
+            ),
+            if (_livekitNote.isNotEmpty)
+              Text(_livekitNote,
+                  style: OutrideType.section(10).copyWith(height: 1.6)),
+            const SizedBox(height: 8),
+            const LiveKitTrialTile(),
+          ],
         ]),
         _section('Auto-connect', [
           SwitchListTile(
@@ -2086,71 +2115,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ];
   }
 
-  Widget _radioRow(int i) {
-    final c = widget.state.radioConfigs[i];
-    final st = widget.state.statusFor(c);
-    final type = driverTypes.firstWhere((t) => t.id == c.driverId,
-        orElse: () => (id: c.driverId, label: c.driverId.toUpperCase(), implemented: true));
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        children: [
-          Container(
-            width: 10,
-            height: 10,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: driverColor(c.driverId),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  c.displayLabel,
-                  style: OutrideType.rowValue(OutrideColors.onDark)
-                      .copyWith(fontSize: 12),
-                ),
-                Text(
-                  st?.error ??
-                      (st?.lastPoll == null
-                          ? 'NOT POLLING'
-                          : '${st!.linkCount} LINKS'),
-                  style: OutrideType.section(10).copyWith(
-                      color: st?.error != null
-                          ? OutrideColors.red
-                          : OutrideColors.muted),
-                ),
-              ],
-            ),
-          ),
-          if (!type.implemented)
-            Text('SOON',
-                style: OutrideType.section(10)
-                    .copyWith(color: OutrideColors.orange))
-          else
-            Switch(
-              value: c.enabled,
-              activeThumbColor: OutrideColors.purple,
-              onChanged: (v) async {
-                await widget.state.setRadioEnabled(i, v);
-                if (mounted) setState(() {});
-              },
-            ),
-          IconButton(
-            icon: const Icon(Icons.delete_outline,
-                color: OutrideColors.muted, size: 20),
-            onPressed: () async {
-              await widget.state.removeRadioAt(i);
-              if (mounted) setState(() {});
-            },
-          ),
-        ],
-      ),
-    );
-  }
 
   Widget _recordRow() {
     final st = widget.state;
@@ -2290,6 +2254,124 @@ class _SettingsScreenState extends State<SettingsScreen> {
       keyboardType: numeric
           ? const TextInputType.numberWithOptions(decimal: true)
           : TextInputType.text,
+    );
+  }
+}
+
+/// ArcGIS elevation / geocoding / routing tools (Dec 15 2026).
+/// Uses ONLY the saved key from secure storage (AppState) —
+/// paste a key above and Save first. No key = buttons explain
+/// and no Esri request is made. Geocode results display-only.
+class ArcGisToolsPanel extends StatefulWidget {
+  const ArcGisToolsPanel({super.key, required this.state});
+  final AppState state;
+
+  @override
+  State<ArcGisToolsPanel> createState() => _ArcGisToolsPanelState();
+}
+
+class _ArcGisToolsPanelState extends State<ArcGisToolsPanel> {
+  final TextEditingController _place = TextEditingController();
+  String _result = '';
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _place.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<String> Function() query) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _result = 'Asking ArcGIS…';
+    });
+    String line;
+    try {
+      line = await query();
+    } catch (_) {
+      line = 'ArcGIS query failed unexpectedly — nothing changed.';
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _result = line;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Listen: paste key -> Save must flip OFF to KEY SAVED live.
+    return ListenableBuilder(
+      listenable: widget.state,
+      builder: (context, _) => _panel(context),
+    );
+  }
+
+  Widget _panel(BuildContext context) {
+    final enabled = widget.state.arcGisEnabled;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          enabled
+              ? 'ARCGIS SERVICES: KEY SAVED (SECURE STORAGE)'
+              : 'ARCGIS SERVICES: OFF — NO KEY SAVED. PASTE A KEY '
+                  'ABOVE AND SAVE TO ENABLE ELEVATION / GEOCODING '
+                  '/ ROUTING.',
+          style: OutrideType.rowValue(
+              enabled ? OutrideColors.green : OutrideColors.amber),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _place,
+          style: OutrideType.rowValue(OutrideColors.onDark),
+          decoration: const InputDecoration(
+            labelText: 'PLACE (FOR GEOCODE / ROUTE)',
+            hintText: 'e.g. Fayetteville, NC',
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton(
+              onPressed: _busy
+                  ? null
+                  : () => _run(widget.state.arcGisElevationHere),
+              child: const Text('ELEVATION HERE'),
+            ),
+            OutlinedButton(
+              onPressed: _busy
+                  ? null
+                  : () => _run(
+                      () => widget.state.arcGisGeocode(_place.text)),
+              child: const Text('GEOCODE PLACE'),
+            ),
+            OutlinedButton(
+              onPressed: _busy
+                  ? null
+                  : () =>
+                      _run(() => widget.state.arcGisRouteTo(_place.text)),
+              child: const Text('ROUTE TO PLACE'),
+            ),
+          ],
+        ),
+        if (_result.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(_result,
+              style: OutrideType.rowValue(OutrideColors.onDark)),
+        ],
+        const SizedBox(height: 4),
+        Text(
+          'CHAT COMMANDS: “ELEVATION HERE”, “WHERE IS <PLACE>”, '
+          '“ROUTE TO <PLACE>”. GEOCODE RESULTS ARE DISPLAY-ONLY, '
+          'NEVER STORED. POWERED BY ESRI.',
+          style: OutrideType.section(10).copyWith(height: 1.6),
+        ),
+      ],
     );
   }
 }

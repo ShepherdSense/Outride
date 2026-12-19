@@ -46,9 +46,19 @@ Fields per `obs`:
 | BINARY | `triggered` bool (req) |
 | ENERGY | `level_db` (req) |
 | MOTION | `zone`, `zone_label` (opt) |
+| DETECT | `label` (req), `confidence` (req, 0..1), `bearing_deg` (opt), `bearing_rel_deg` (opt, −180..180), `dist_m` (opt, null in v1), `cam` (opt) |
+| POSE | `x_m`, `y_m`, `z_m` (req, VIO local frame — NOT GPS), `heading_deg` (opt), `speed_mps` (opt), `quality` (req for usability, default 0.0), `state` (OK / INITIALIZING / FAILED) |
+| VOXL_STATUS | `cameras[]` (opt), `tflite_running` (opt, default false), `model`, `sdk` (opt) |
 
 Common optional: `lat`, `lon` (sensor position; `0,0` rejected),
 `t` (unix seconds; receive time used when absent/insane).
+
+Registration is a different `type`, not an `obs` — `sensor_announce`
+(`{"type":"sensor_announce","kind":"voxl","sensor":"…","model":"…",
+"cameras":[…],"sdk":"…","t":…}`), sent on start + every 30 s.
+Handled by `GenericSensorDriver` before the `sensor_obs` dispatch;
+a malformed announce is dropped silently, never counted malformed.
+See `docs/voxl_integration_spec.md` §5 for the VOXL verbs.
 
 ### 1c. Parser contract
 
@@ -131,6 +141,15 @@ alignment). Current gates:
   scaled by array confidence, quality = angular alignment.
 - BINARY: triggered + track within ~12 m → +0.10, quality 1.0.
 - MOTION: +0.15 (camera saw motion where the track is), quality 1.0.
+- DETECT (VOXL): bearing gate Δ≤25° around the drone-to-track
+  bearing → up to +0.15 scaled by detection confidence, quality =
+  angular alignment. Requires a usable VIO pose (state OK, quality
+  ≥ 0.5, fresh) as the sensor position — the caller supplies the
+  drone's field position + heading; with no usable pose the
+  observation is silent. If `dist_m` is present, the RANGE ±12 m
+  distance gate also applies. Never negative, never a veto.
+  Bearings are estimates from camera geometry; the label is a model
+  label, never an identification.
 - SPECTRUM / ENERGY: +0 (context for the evidence view, not a vote;
   ENERGY already drives the tripwire — no double counting).
 
@@ -226,6 +245,7 @@ Validated against `tools/validate.py --profile H --strict` (EO sample:
 | RANGE | — | **not exported**: no LIDAR modality; shoehorning into EO/IR would misstate the measurement |
 | BINARY | — | **not exported**: no PIR modality |
 | ENERGY | — | **not exported**: rides the existing RF crossing-event path |
+| DETECT | — | **not exported**: the EO arm bans `class_name` / `confidence` / `classification` / `label` — a model label must never be exported as a classification. Local-only: map overlay + corroboration |
 
 Banned feature keys (`label`, `confidence`, …) are avoided
 (`zone_label`). The merge wraps the payload in the standard envelope
@@ -288,11 +308,17 @@ void reportBearing(const char* id, float deg, float conf) {
 |---|---|
 | `lib/models/sensor_observation.dart` | observation model, corroboration, ZMeta payload |
 | `lib/services/sensor_protocol.dart` | UART + UDP parser/serializer (pure Dart) |
+| `lib/services/sensor_event.dart` | typed `SensorEvent` union (11 variants) + `parseEvent` |
 | `lib/services/node_udp_hub.dart` | shared UDP 49160 hub (public, refcounted) |
-| `lib/services/generic_sensor_driver.dart` | driverId `sensor`: ingest + virtual links |
+| `lib/services/generic_sensor_driver.dart` | driverId `sensor`: ingest + virtual links + VOXL announce/pose/status |
 | `lib/services/camera_driver.dart` | driverId `camera`: webhook + ONVIF + snapshots |
 | `lib/screens/sensor_overlay.dart` | map rendering helpers (pure) |
-| `test/sensor_protocol_test.dart` | 26 tests |
+| `lib/state/app_state.dart` | `voxlNodes` + `latestVoxlDetections` + DETECT merger geometry |
+| `field_kit/voxl_bridge/` | VOXL bridge (C): `voxl-outride-bridge.c`, `voxl_translate.c/.h`, `test_harness.c`, Makefile, config example, systemd unit, README |
+| `docs/voxl_integration_spec.md` | VOXL integration spec (verbs, bridge, bench steps) |
+| `test/sensor_protocol_test.dart` | protocol tests |
+| `test/voxl_integration_test.dart` | VOXL protocol / event / corroboration / driver / AppState tests |
+| `test/voxl_gui_test.dart` | VOXL Sensors card + Drone tab panel widget tests |
 
 ## 10. Merge seams (for the integrator)
 

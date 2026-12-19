@@ -473,6 +473,62 @@ void main() {
           'OUTRIDE-${joinerNodeId.substring(0, 6)}:rf1');
       expect(received.first.type, SensorObsType.energy);
       expect(received.first.levelDb, -67.0);
+      expect(received.first.untrusted, isFalse);
+
+      // An UNTRUSTED LR20 BINARY re-shared by the joiner must arrive
+      // still marked untrusted — never as a trusted local sensor.
+      final untrustedInner = SensorProtocol.toUdpJson(SensorObservation(
+        type: SensorObsType.binary,
+        sensorId: 'lr20:fetch-ball',
+        timestamp: DateTime.utc(2026, 11, 17, 12),
+        triggered: true,
+        untrusted: true,
+      ));
+      expect(untrustedInner['trust'], 'untrusted');
+      final untrustedEnvelope = await fleetEncryptEnvelope(
+        sessionKey: sessionKey,
+        fleetId: rec.fleetId,
+        fromNode: joinerNodeId,
+        innerJson: untrustedInner,
+      );
+      await member.handleFleetDataText(jsonEncode(untrustedEnvelope));
+      expect(received.length, 2);
+      final peerObs = received.last;
+      expect(peerObs.sensorId,
+          'OUTRIDE-${joinerNodeId.substring(0, 6)}:lr20:fetch-ball');
+      expect(peerObs.type, SensorObsType.binary);
+      expect(peerObs.triggered, isTrue);
+      expect(peerObs.untrusted, isTrue);
+
+      // A peer's shared DETECT keeps its VOXL fields across the hop
+      // (review fix — the receive copy used to drop detectLabel /
+      // bearingRelDeg / detectCam, so the DETECT arrived bearing-less
+      // and could never corroborate here).
+      final detectInner = SensorProtocol.toUdpJson(SensorObservation(
+        type: SensorObsType.detect,
+        sensorId: 'voxl2_starling',
+        timestamp: DateTime.utc(2026, 11, 17, 12),
+        detectLabel: 'person',
+        confidence: 0.82,
+        bearingDeg: 137.0,
+        bearingRelDeg: 12.5,
+        detectCam: 'hires_small_color',
+      ));
+      final detectEnvelope = await fleetEncryptEnvelope(
+        sessionKey: sessionKey,
+        fleetId: rec.fleetId,
+        fromNode: joinerNodeId,
+        innerJson: detectInner,
+      );
+      await member.handleFleetDataText(jsonEncode(detectEnvelope));
+      expect(received.length, 3);
+      final detectObs = received.last;
+      expect(detectObs.type, SensorObsType.detect);
+      expect(detectObs.detectLabel, 'person');
+      expect(detectObs.confidence, 0.82);
+      expect(detectObs.bearingDeg, 137.0);
+      expect(detectObs.bearingRelDeg, 12.5);
+      expect(detectObs.detectCam, 'hires_small_color');
       await member.stop();
       await joiner.stop();
     });

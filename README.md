@@ -15,7 +15,7 @@ Built by **ShepherdSense**.
 
 ## Download
 
-**Latest release: [v0.30.1](https://github.com/ShepherdSense/Outride/releases/tag/v0.30.1)** — GL.iNet router support + Sensors grid + Tunnels & Feeds + tripwire layers + smoother heat map.
+**Latest published release: [v0.33.0](https://github.com/ShepherdSense/Outride/releases/tag/v0.33.0)**. Previous: [v0.32.0](https://github.com/ShepherdSense/Outride/releases/tag/v0.32.0)**.
 
 **Just want the app?** Grab the latest release — no building needed:
 
@@ -28,6 +28,16 @@ Every tagged release is built automatically by GitHub Actions — see [all relea
 
 
 > **Status note — v0.17.0:** the v0.17.0 features (adaptive baseline, RTI imaging weights, ESP32 CSI pipeline, Doppler refinement, WPP-IDP passive radar, validation benches) are implemented and tested in CI, but **field validation is still pending** — they have not yet been proven against live targets. Treat v0.17.0 capabilities as experimental until field-tested.
+
+## What's new in v0.33.0
+
+- **MapLibre maps, both platforms** — USGS satellite/topo, hillshade, CONUS opening view with live GPS dot, offline auto-download; old tile packs removed. Windows home is a whole-screen draggable/zoomable map with glass status tiles and ALERTS/HUNT toggles; Android mission UI with Cooper adaptive icon.
+- **Deterministic control harness** — plain-language commands with confirm-first consequential changes, Whisper English STT, skills + review-gated skill packs, Jev shadow-only (default off).
+- **Cameras** — list-first ACTIVATE tiles, OAK/PiCam/EUD cameras, object-class only.
+- **Fetch** — radar scope, honest transmitter count, compass rotation software-ready (magnetometer not fitted), LoRa orientation design-only, CSI/vitals bench-only.
+- **Integrations** — Mayara ARPA, AryaOS, Sparrow/AIRSPACE/remoteid-sentinel/ADOS, vision bridge: receive/corroboration-only (cooperative feeds default off), hardware verification stated per doc. ML drone-type classifier (synthetic-trained), YOLO11n possible-drone detector (AGPL model), code-exec/autopilot in harness.
+
+Full detail: [CHANGELOG.md](CHANGELOG.md).
 
 ## What it does
 
@@ -189,6 +199,8 @@ Every version keeps its own built apps — download whichever version you want, 
 
 | Version | Android | Windows | What's new |
 |---|---|---|---|
+| [v0.31.0](https://github.com/ShepherdSense/Outride/releases/tag/v0.31.0) | [outride-android.apk](https://github.com/ShepherdSense/Outride/releases/download/v0.31.0/outride-android.apk) | [outride-windows.zip](https://github.com/ShepherdSense/Outride/releases/download/v0.31.0/outride-windows.zip) | Full v0.30.0 delta ported onto the v0.30.1 line (amber retheme, motion layer, dip time series, tripwire notifications, Freezed sensor events, TripState, Hungarian stitching) + Meshtastic improvements package (per-packet link stream, ORT1 probe payload, MQTT tap, hygiene config, authenticated control plane) |
+| [v0.30.1](https://github.com/ShepherdSense/Outride/releases/tag/v0.30.1) | [outride-android.apk](https://github.com/ShepherdSense/Outride/releases/download/v0.30.1/outride-android.apk) | [outride-windows.zip](https://github.com/ShepherdSense/Outride/releases/download/v0.30.1/outride-windows.zip) | GL.iNet support + Sensors grid + Tunnels & Feeds + tripwire layers + smoother heat map |
 | [v0.29.7](https://github.com/ShepherdSense/Outride/releases/tag/v0.29.7) | [outride-android.apk](https://github.com/ShepherdSense/Outride/releases/download/v0.29.7/outride-android.apk) | [outride-windows.zip](https://github.com/ShepherdSense/Outride/releases/download/v0.29.7/outride-windows.zip) | Native Cloudflare hub support + ZeroTier support built in; fresh installs open LIVE, web sim stays simulated |
 | [v0.29.6](https://github.com/ShepherdSense/Outride/releases/tag/v0.29.6) | [outride-android.apk](https://github.com/ShepherdSense/Outride/releases/download/v0.29.6/outride-android.apk) | [outride-windows.zip](https://github.com/ShepherdSense/Outride/releases/download/v0.29.6/outride-windows.zip) | B1 fusion bench + node power-sizing calculator (benches built, measurement pending recorded data) |
 | [v0.29.5](https://github.com/ShepherdSense/Outride/releases/tag/v0.29.5) | [outride-android.apk](https://github.com/ShepherdSense/Outride/releases/download/v0.29.5/outride-android.apk) | [outride-windows.zip](https://github.com/ShepherdSense/Outride/releases/download/v0.29.5/outride-windows.zip) | 1:1 tiles by default, three-tab UI, encrypted fleet chat (experimental), live GPS map |

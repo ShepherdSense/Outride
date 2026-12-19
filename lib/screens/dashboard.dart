@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/link_sample.dart';
 import '../services/build_age.dart';
+import '../services/drone_type_classifier.dart';
 import '../services/health.dart';
 import '../services/phone_tier.dart';
 import '../services/radio_driver.dart';
@@ -234,7 +235,7 @@ class DashboardScreen extends StatelessWidget {
           Row(
             children: [
               ElevatedButton(
-                onPressed: state.polling ? state.stop : state.start,
+                onPressed: state.polling ? () => state.stop(operator: true) : state.start,
                 child: Text(state.polling ? 'STOP' : 'START'),
               ),
               const SizedBox(width: 12),
@@ -469,6 +470,21 @@ class DashboardScreen extends StatelessWidget {
                       ? '${e.aiLabel} EST'
                       : '${e.aiLabel} ${(e.aiConfidence! * 100).toStringAsFixed(0)}% EST',
               OutrideColors.purple),
+          const SizedBox(height: 6),
+          _dataRow(
+              'ML TYPE',
+              e.droneType == null
+                  ? '—'
+                  : e.droneTypeConfidence == null
+                      ? '${droneTypeDisplayLabel(e.droneType!)} EST (synthetic-trained)'
+                      : formatDroneTypeGuess(
+                          e.droneType!, e.droneTypeConfidence!),
+              OutrideColors.purple),
+          if (e.likelyNoise) ...[
+            const SizedBox(height: 6),
+            _dataRow('NOISE FLAG', 'LIKELY NOISE — CHECK BEFORE ACTING',
+                OutrideColors.red),
+          ],
           const SizedBox(height: 10),
           Text('SIZE AND AI LABELS ARE HEURISTIC ESTIMATES, NOT IDENTIFICATION. '
               'THE CLASSIFIER WAS TRAINED ON SYNTHETIC DATA.',

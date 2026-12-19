@@ -1,5 +1,238 @@
 # Changelog
 
+## v0.33.0 — Dec 18, 2026
+
+- **MapLibre map replacement (Windows + Android).** Old tile-pack
+  stack purged (~9,400 lines). USGS satellite/topo basemaps,
+  DEM hillshade, SAT/TOPO toggle, whole-CONUS opening view with
+  live GPS dot with accuracy radius, offline auto-download of current area
+  (SAT+TOPO, honest SAVED/DOWNLOADING labels; needs internet,
+  GPS fix, and USGS coverage — US only). Windows home is
+  whole-screen map: drag/pinch/wheel zoom, glass tiles with
+  Drivers & Links, Fetch, Alert, Distance/Direction,
+  Speed/Confidence, GPS/FOLLOW/MAP/ALERTS/HUNT/HEALTH toggles.
+  Android main-screen glass tiles removed; nav-dock inset fixed.
+  No 3D terrain mesh (hillshade only). ArcGIS kept for
+  elevation/geocode/routing; offline packs removed.
+- **New GUIs.** Windows Obsidian-style charcoal/purple glass
+  shell, ribbon-only, Cooper faded-ComTac icon all platforms.
+  Android mission-control UI, adaptive icon, header cleanup.
+  Android freeze fixed (single Maven ONNX Runtime).
+- **Deterministic harness authority.** Loaded-model AI off;
+  deterministic engine + every-setting registry, confirm-first
+  consequential changes. Whisper tiny.en STT (English only),
+  Kokoro/Supertonic/system TTS, Jev DeBERTa shadow-only default OFF, inert without a hub build; no DeBERTa sidecar shipped.
+  Five built-in micro-skills + user skill packs (review-gated).
+- **Cameras list-first.** ACTIVATE/DEACTIVATE tiles, OAK-D Pro /
+  OAK4-D bridges, PiCam LAN discovery, EUD camera ON/AUTO/OFF (experimental, unverified on real EUD),
+  movable/resizable tiles, object-class only. LiveKit trial
+  default OFF.
+- **Fetch.** Radar fused dot/trail/ghost suppression, honest
+  distinct-transmitter count, compass true-north rotation software-ready
+  (WMM2025; magnetometer not fitted/verified), LoRa orientation
+  design doc only (not implemented), vitals estimator and
+  Wi-Fi CSI sketch bench/evaluation only, not app-integrated
+  or flashed-verified, Sense HAT / ARK SAM compass benches.
+- **Integrations (receive/corroboration-only).** Mayara
+  marine-radar ARPA, AryaOS cooperative CoT,
+  Sparrow/AIRSPACE/remoteid-sentinel/ADOS feeds (default off);
+  vision bridge, universal plug-in detection, and Marker
+  illuminator ingest run when their sources appear. None hardware-verified unless stated in docs.
+- **ML + code exec.** Drone-type classifier + noise filter
+  wired in (synthetic-trained; field accuracy unverified),
+  YOLO11n possible-drone detector in OAK bridge (AGPL model,
+  hedge wording), chat-harness code-exec/autopilot with
+  isolate runner and change caps.
+- **Research items (experimental/inert).** Dec 14 sweep:
+  RSS frame audit, emission bench, cross-link guard, BFI note.
+
+## Unreleased — Dec 14 research-sweep items (EXPERIMENTAL, experimental, inert/unwired)
+
+- **Mixed-cycle RSS audit** (Janssens et al., *Data* 2026):
+  per-link age/spread/stale reporting for assembled RSS frames;
+  pass bar spread ≤ 1 cycle. **Emission/Remote-ID bench scoring**
+  (Dalkıç, Preprints 202612.0866, not peer-reviewed): E1/E2/E4 layers scored
+  separately with busy-AP negative soak; identity never authority.
+  **Cross-link consistency guard** (Kortz et al., arXiv:2611.32386,
+  body UNREAD): single-link-only disturbance never reaches
+  tripwire authority; ≥2 separated geometry-consistent links for
+  high confidence. **BFI EMCON note** (Xiao et al., NDSS 2025):
+  plaintext BFI leaks occupancy; AP obfuscation paper-only.
+  See `docs/research_dec14.md`. Corroboration-only throughout;
+  RF tripwire stays detection authority.
+
+## Unreleased — verification fix round (skills + Mayara)
+
+- **Skills:** an explicitly invoked pack now gates its whole
+  remainder (mutating commands no longer yield past it;
+  "use the brief-only skill to stop monitoring" gate-refuses
+  and audit-logs), and deterministic/bypass/yield turns consume
+  the forced pack instead of leaking it. Install review names
+  every coverage-reducing power held; CoT export-tuning
+  settings require `network: export`; permission growth
+  includes bundled data/references. Installed packs are
+  content-hash checked at load (any on-disk edit refused) and
+  registry records without approved permissions fail closed —
+  packs installed before this change need one reinstall
+  through install review. Disabling/uninstalling a pack
+  cancels its staged confirm.
+- **Mayara:** persisted enable starts polling at boot; dark
+  candidates count fresh `tracking` tracks only, stale tracks
+  prune even on poll failure, and the AIS cross-check requires
+  the listener to actually be listening. Wrong-shape 200s
+  surface as errors, dot/slash radar ids are rejected, host
+  entry is sanitized on every save path (scheme/path stripped,
+  default port 6502 incl. IPv6), and enabled-with-no-host
+  reads "no address set" on the home row.
+
+## Unreleased — Mayara marine-radar ARPA (EXPERIMENTAL)
+
+- **NEW: Mayara ARPA ingest (`docs/mayara.md`).** GET-only poll
+  of the Signal K Radar API target list (mayara-server,
+  Apache-2.0; default port 6502, `--targets arpa` server-side).
+  Receive-only — Outride never controls or transmits through
+  the radar — default off, Settings switch + home row,
+  corroboration/upgrade only (+0.10 class, one cooperative
+  vote per track total, 300 m radius floor for ARPA
+  centroids). ARPA tracks with no matching fresh AIS identity
+  (AryaOS lane) are flagged dark candidates — corroboration
+  wording only, never an identification; unchecked when no
+  AIS source is enabled. Simulated mode synthesizes labeled
+  SIMULATED tracks with no network. Not hardware-verified.
+
+## Unreleased — AI skills + user skill packs (EXPERIMENTAL)
+
+- **NEW: five built-in micro-skills for the in-app AI**
+  (`docs/ai-skills.md`). Dart-routed, one per turn, ≤800 tokens:
+  alert triage with tiered verdict + what-to-check-next, device
+  troubleshooting playbooks (Silvus/Meshtastic/CoT/Fetch/GPS),
+  manual answers with citations or honest abstention (TF-IDF over
+  29 distilled chunks, no new model download), guided checklists
+  (perimeter bring-up, shift change) sequenced in Dart over
+  validated actions, and operator memory (pinned profile +
+  searchable log, confirm-gated writes).
+- **NEW: user-loadable skill packs** (`.outride-skill` zip or
+  folder, SKILL.md manifest). Plain-English install review with
+  SHA-256 + unsigned badge, Skills screen (enable/disable,
+  provenance, last-used, uninstall, export), watched skills/
+  folder, permission-growing updates require re-approval, three
+  bundled example packs. A pack can only recombine existing
+  powers: manifest subset re-enforced at execution, code-exec
+  double-gated, no scripts/binaries/URLs, defensive-only guards
+  run before routing and cannot be overridden by skill text.
+
+## Unreleased — Sparrow / AIRSPACE / remoteid-sentinel / ADOS (EXPERIMENTAL)
+
+- **NEW: four cooperative feeds (`docs/cooperative-feeds.md`).**
+  Sparrow DroneID CoT ingest on the existing listen socket;
+  AIRSPACE dongle + remoteid-sentinel sidecar bridges
+  (`field_kit/`) emitting `cooperative_track` on UDP 49160 with
+  advisory spoof grading; Altnautica ADOS GET-only telemetry +
+  vision poll (key in secure storage). All receive-only, default
+  off, home rows + Settings switches, corroboration/upgrade only
+  (+0.10 class, one cooperative vote per track, identity dedupe
+  across direct Remote ID / AryaOS / Sparrow / AIRSPACE /
+  sentinel). Cooperative broadcasts only; none hardware-verified.
+
+## Unreleased — AryaOS cooperative tracks + vision tracking (EXPERIMENTAL)
+
+- **NEW: AryaOS cooperative-track ingest (`docs/aryaos.md`).**
+  ADS-B / AIS / Remote ID / DJI DroneID tracks an AryaOS gateway
+  republishes as CoT are classified on the existing CoT listen
+  socket (default 239.2.3.1:6969), shown as an AryaOS gateway row
+  on the home page, and fed to fusion as corroboration/upgrade
+  only (+0.10 class, freshness-weighted, never originating, never
+  vetoing). Receive-only; default off; identity rendered as a
+  broadcast claim. Cooperative broadcasts only — an RF-silent
+  drone emits none of these. Untested against real AryaOS
+  hardware.
+- **NEW: vision-bridge VISION feed in the chat harness.**
+  `vision_bridge.py` VISION datagrams (UDP 49160) now reach the
+  harness vision layer (`lib/services/vision_bridge_feed.dart`),
+  including stable ByteTrack track IDs + track direction from the
+  bridge's experimental Supervision/Trackers layer. Bearing is
+  claimed compass only when the bridge reports a camera heading;
+  image-plane track heading is never shown as compass.
+
+## Unreleased — Auto-connect home page
+
+- **NEW: Auto-connect home page (tab 0 is now HOME).** The launch view
+  is the hub: the START button sits at the top and turns green while
+  running; the live map follows (same map, not a second one); scroll
+  down and the bottom lists every connection the app has — devices,
+  Bluetooth, Wi-Fi, tunnels — each showing the port it came in on
+  (USB interface address, local UDP/TCP port, BLE address; real values
+  only, never invented). One-tap actions live on the same page (add
+  Fetch ball, scan network, scan Bluetooth, check tunnels) — no
+  settings dive for gear that is already known.
+- **NEW: Home discovery (`lib/services/home_discovery.dart`).** One
+  merged device list from passive UDP 49160 `sensor_announce`
+  listening (any kind — VOXL today, generic kinds tomorrow; malformed
+  announces dropped silently), the existing DeviceAutoConnect watchers
+  (Silvus USB; validated candidates only, never a blind scan), and a
+  persisted known-device store (`rf_sentry_known_devices_v1`) that is
+  revalidated on launch and never deletes a device for being absent.
+  A full LAN scan stays a one-tap action, never automatic on launch.
+  Watchers now run from boot instead of only while polling, so a
+  radio plugged in while idle is still auto-added.
+- **NEW: Fetch ball is a first-class home-page device.** The LR20
+  bridge never sends `sensor_announce` (only `sensor_obs` BINARY for
+  `lr20:fetch-ball`), so the app detects bridge traffic on UDP 49160
+  and auto-adds FETCH + SENSOR BUS — the same pair the Add Radio form
+  adds. The Add Radio form now shares the one `AppState.addFetchBall`
+  path with the home page. This also explains Jeremy's "no setting to
+  turn on a Fetch ball" report: the released v0.32.0 lists FETCH in
+  the driver dropdown but rejects the blank address with "Enter the
+  radio address (IP)" and adds nothing (no `addresslessDriverIds` on
+  that line); the rebased fix already repaired the form, and this
+  change surfaces the ball on the home page itself.
+- **ML seam:** `docs/home-ml-seam.md` — the home page guarantees the
+  fused picture and the device list to the parallel ML branch and
+  expects corroboration-only labels back. No code coupling either way.
+
+## Unreleased — LR20 Fetch app wiring rebased onto v0.32.0
+
+- **NEW: LR20 Fetch app wiring (rebased from the v0.30.1 fix branch).**
+  FetchDriver ingests the LR20 bridge's Sensor Protocol BINARY datagrams
+  (`lr20:fetch-ball`) into the same event store as bench FUSED JSON:
+  five trip bools are the source of truth, fix = lat/lon present (never
+  zero-filled, never stale), BFI extras never read. Every LR20 event is
+  marked UNTRUSTED (raw unauthenticated LoRa, no encryption) and surfaced
+  in the Fetch status card and the Sensors Fetch Ball pill. Settings →
+  Radios & Networks → Add Radio accepts a blank address for drivers that
+  listen instead of dialling (FETCH / SENSOR BUS / ESP32 / CAMERA);
+  adding FETCH also adds SENSOR BUS once (corroboration path, capped
+  +0.10, upgrade-only). Trust gate: untrusted observations still
+  corroborate but NEVER drive the tripwire — GenericSensorDriver emits
+  no virtual link for them, and UNTRUSTED survives the fleet hop.
+  See `REBASE-NOTES.md` for the full rebase record (conflicts,
+  reverted sync drift, restored v0.32.0 files).
+
+## v0.32.0 — 2026-12-01 — VOXL / Modal AI perception feed (experimental, unverified on hardware)
+
+- **NEW: VOXL / Modal AI perception feed (EXPERIMENTAL, unverified on hardware).** A VOXL 2 / VOXL 2 Mini board's cameras and VIO become one more Outride sensor: `voxl-tflite-server` detections and `voxl-open-vins-server` VIO pose flow into the Sensor Protocol as new verbs DETECT / POSE / VOXL_STATUS plus `sensor_announce` registration (UDP 49160), following the CSI/WIND precedent exactly (never-throw parsers, typed models, fail-safe defaults, byte-identical round-trips). DETECT maps onto `SensorObsType.detect` with model label + confidence + bearing (absolute when the drone's heading is known, else nose-relative) + camera; `dist_m` is null in v1, never estimated from box size. New `SensorEvent` variants (detect / voxlPose / voxlStatus), `GenericSensorDriver` ingest with per-sensor latest pose/status maps + announce registration, `AppState.voxlNodes` (Connected <30 s fresh / Standby announced-but-stale / Off never-announced) + bounded latest-detections list (last 20), eleventh Sensors grid card (`VOXL / Modal AI`, steel sky blue, experimental, tap opens the Drone tab) and a `VOXL PERCEPTION (MODAL AI)` panel in the Drone tab (node line + status pill, cameras + tflite state, latest 5 detections, VIO pose line, honesty banners). DETECT corroborates tracks upgrade-only (bearing gate Δ≤25°, boost scaled by confidence, max ~0.15; RANGE gate only when `dist_m` is present; no usable pose → no vote; never negative, never veto) using the node's latest usable VIO pose as sensor position; DETECT stays local-only (`toZMetaPayload` → null — a model label must never be exported as a classification). Bridge in `field_kit/voxl_bridge/` (C11, links libmodal-pipe only at build time on the board): read-only MPA subscriptions, mapping in a pipe-independent unit (`voxl_translate.c/.h`) with a host test harness (`make test`, 30 checks, system gcc), Makefile + example config + systemd unit + README. Defensive-only throughout: perception data in, nothing out to the aircraft; no flight/pilot/autonomy commands, no nano-tracker, no video stream in v1; no ModalAI code vendored or copied. **Honest scope: built and unit-tested, NOT verified on hardware** — the bridge binary cannot be compile-checked in this sandbox (no voxl-cross toolchain); box-coordinate convention (normalized 0..1 assumed), VIO yaw convention, VIO_STATE_* codes, and HFOV all await the bench steps in `docs/voxl_integration_spec.md` §10.2.
+- **Verified in this workspace:** `flutter analyze` clean; full suite 1,384 tests (1,340 baseline + 44 new: 37 in `test/voxl_integration_test.dart` + 7 in `test/voxl_gui_test.dart`): serial run 1,382 passed, 2 failed — both unrelated to this change (`device_autoconnect_test` dedup, `fleet_crypto_test` Argon2id wrong-PIN), both pass standalone (33/33 combined); the failures are contention flakes from 5–6 suite runs sharing this cell's 1.5 CPUs / 6 GB (an OOM kill was observed mid-run). Bridge host harness `make test`: 30 checks, 0 failures. NOT verified on-device/EUD; no VOXL hardware is in hand.
+
+## v0.31.0 — 2026-11-28 — v0.30.0 delta ported onto the v0.30.1 line + Meshtastic improvements
+
+- **NEW: the full v0.30.0 delta, ported file by file onto the v0.30.1 base** (branch `release/v0.30.0` is never pushed/tagged; its content lives here now). Warm-amber retheme (single accent `#F3BF3E`, filled primary button + selected tab only), black-tri app icon (`assets/icon/outride_icon_1024.png`, md5-verified against the source) + header lockup `[icon] OUTRIDE` in the shared AppBar, motion layer (TripStateIndicator, AnimatedValueText, LiveDot, SlideInRow, fade/slide tab transitions), per-link dip time series (FL Chart 1.3.1, `LinkDipSeriesCard` on Radios & Links), background tripwire notifications (Android-only, default OFF, `flutter_local_notifications` 23.0.4 + `permission_handler` 13.0.2), Freezed sealed sensor-event types (`SensorEvent`, 8 variants; `GenericSensorDriver` dispatches via exhaustive `when()`), explicit tripwire state machine (`TripState { armed, tripped, confirmed, cleared }` + `stateFor()`), Hungarian batch association (`TrackStitcher.checkHandoffs()`), and the base-defect fix (`lib/services/experimental_build.dart` now exists on the line with `kIsExperimentalBuild = false`; `AppState.feedServerStatus = 'off'`). Tagline **"Protect the herd"** throughout. The old Cooper icon is preserved as `assets/icon/cooper_icon_linkedin_1024.png` — it stays the LinkedIn post asset.
+- **NEW: Meshtastic improvements package (2026-11-28).** Per-packet link stream (`MeshLinkSeries`, every received MeshPacket logged with rx_snr / rx_rssi / hop count / portnum; `detectStep` step detector), ORT1 sensing payload on private portnum 300 (`MeshtasticProbeSender`, OFF by default, 1–5 min cadence, ≤10% utilization guard), MQTT tap (`MeshtasticMqttTap`, private broker only — throws for `mqtt.meshtastic.org`), hygiene config (`MeshtasticMeshConfig.validate()`: 32-byte PSK, AEAD, ≤3 admin keys, `ignore_mqtt` on infrastructure), authenticated control plane (`LinkSample.rssi` + `LinkSample.authenticated`; unauthenticated mesh data is UNTRUSTED fusion input — corroborate/upgrade, never veto). Driver unified onto the shared protobuf reader (`meshtastic_proto.dart`); **rx_rssi is MeshPacket field 12, NOT field 9** (field 9 is hop_limit; rx_snr 8, hop_start 15). Per the hygiene doc §11, the package is exercisable through the public bench read path `driver.linkSeries` — no settings UI, no app instantiation of the probe sender / tap until explicitly approved. Meshtastic stays a link-health / presence layer: it is NOT tripwire-grade, and is never labelled so anywhere.
+- **Meshtastic tripwire gate — honest scope (re-review fixes, 2026-11-28).** (a) The tripwire gate was added this release: unauthenticated Meshtastic samples skip `_tripwire.process` (still recorded to history as UNTRUSTED fusion input — corroborate/upgrade, never veto). (b) Meshtastic tripping is fully OFF in v0.31.0 — no production code ever constructs a `MeshtasticMeshConfig` (`MeshtasticDriver.fromAddress (via driverFor)` builds the driver with no meshConfig, and nothing in `AppState` ever sets one), so `authenticated` is always false in the live app and no Meshtastic sample can trip today; plumbing `MeshtasticMeshConfig` into the driver factory is a follow-up, not this release. (c) "Authenticated samples still trip" is true only at unit level — no positive-path AppState test is possible through the app's current wiring. The same gate now also keeps unauthenticated Meshtastic samples out of guided calibration (`_accumulateCalibration`), so a spoofed dip cannot bias a link's median or the path-loss fit. The gate comment was corrected too: gated samples skip enrichment entirely, so history carries raw samples (dip 0, baseline/threshold NaN) and the dip-series chart shows no dip for unauthenticated mesh links.
+- **NOT built: m2cgen conversion** (carried from v0.30.0). m2cgen 0.10.0 cannot export sklearn `MLPClassifier` to Dart — no neural-network assembler, upstream dormant since 2022. The hand-written `TinyMlp` kernel stays the inference path. Evidence: `research_notes/m2cgen-fit-2026-11-25.md`.
+- **Repo-side (from v0.30.0):** `.fvmrc` pins Flutter 3.47.5; all workflow `uses:` pinned to verified commit SHAs + `persist-credentials: false` on checkout steps. CodeQL NOT added — it does not support Dart; `flutter analyze` in CI stays the gate.
+- **Patrol smoke test added, UNVERIFIED** (carried from v0.30.0). `patrol` 4.12.0 dev dep + `integration_test/picture_smoke_test.dart`. Never executed — no device/emulator in the sandbox.
+- **Verified in this workspace:** `flutter analyze` clean, full suite 1340/1340 (1234 carried from the v0.30.0 port — 1174 v0.30.1 baseline + 60 net new — plus 102 Meshtastic package tests + 2 unauthenticated-Meshtastic tripwire-gate tests + 2 unauthenticated-Meshtastic calibration-gate tests). NOT verified on-device/EUD; notifications + Patrol smoke test + Meshtastic bench items 6–8 (probe frame `from`/`id` fill-in, second TCP 4403 client, MQTT tap broker-drop reconnect) await hardware.
+
+## v0.30.1 — 2026-11-26 — GL.iNet support + Sensors grid + Tunnels & Feeds + tripwire layers + smoother heat map
+
+- **NEW: GL.iNet support (EXPERIMENTAL) — a GL.iNet OpenWrt travel router (Beryl AX, Slate AX) as the portable field hub.** Read-only JSON-RPC client for firmware 4.x (`lib/services/glinet_router.dart`): probe, login, router info/status/load, client list. Auth is challenge → unix-crypt (pure-Dart md5/sha256/sha512, `glinet_crypt.dart`) → login hash; the router admin password is session-only and never stored, the SID lives in memory only, and the client never writes router settings. The Radios & Networks screen hosts the hub in-section (host/user/password, Probe/Connect/Disconnect, status + client rows). Setup guidance in `docs/glinet-support.md`. **No GL.iNet hardware is in hand — built and tested, not verified on hardware; never present synthetic data as measurement.**
+- **NEW: Sensors grid — the Sensors section is a two-column card grid.** Ten cards (Silvus RF Mesh, Fetch Ball, Meshtastic, Wi-Fi Sensing, Bluetooth, GPS, mmWave Radar, Microphone Array, Camera, Spectrum), each icon + name + short description + status pill (Connected / Standby / Off), one colour per sensor (Meshtastic green, Wi-Fi/Bluetooth blue, Fetch transparent red, the rest fitted to the sensor), on translucent dark glass panels. Header with the active count, an "Only connected" filter, and a "Scan for new sensors" button (real LAN scan). Fetch Ball carries Jeremy's words: "Thrown sensor for extended object / human detection". Amber only as the active-state accent on this screen — no global retheme.
+- **NEW: Radios & Networks lives in Sensors — all radios and network connections in one place.** The RADIOS and FIND RADIOS ON LAN sections moved verbatim from Settings (same rows/form/scan); Settings keeps only a link row. Networks rows (Wi-Fi, Bluetooth) open their detail screens. Everything carries the transparent glass-purple treatment.
+- **NEW: Tunnels & Feeds — set-up-in-place detail screens for every radio/network option (progressive depth: Sensors grid → Radios & Networks → detail screen).** WireGuard (new detection service `wireguard_detect.dart`, 10.99.0.0/24; the WireGuard app provides the tunnel, Outride only recognizes it — detection never flips the transport), Cloudflare (wires the existing v0.29.7 auto-path: probe result, auto-path toggle, manual connect; still needs a domain — none is configured yet), Tailscale (new detection service `tailscale_detect.dart`, 100.64.0.0/10 CGNAT, EXPERIMENTAL; detection + guidance only, no new transport), ZeroTier (wires the existing v0.29.7 path: tunnel status, local address, gateway 10.99.1.1, stored network ID; still needs his network ID), Predator-RF (surfaces the existing CoT feed: listener/publisher state, multicast 239.2.3.1:6969, last-received info), ZMeta (core host/port/transport/enable inline + join via the existing invite-code dialog). Detection drives connection wherever a path exists; nothing here configures by file edits or outside apps.
+- **NEW: fusion-map tripwire layers — see what tripwires are available.** "Wi-Fi tripwires" and "BLE tripwires" toggles on the field map; the Wi-Fi panel lists handshook APs (HANDSHOOK chip) and tripped APs (TRIPPED chip) with RSSI, the BLE panel lists scanned devices with proximity buckets and signal bars. Wi-Fi devices carry a Wi-Fi symbol, BLE devices a BLE symbol, and radios on the map are a Silvus-4200-style silhouette (box + two antennas) instead of dots. Listen-only throughout: APs are listed, never plotted (no map position), nothing transmits.
+- **Improved: the heat map is smaller and smooth.** Shadow and RTI discs are ~24% smaller and soft-edged (radial gradient, no hard rim), and a `HeatSmoother` eases each cell's intensity in and out per repaint (new cells fade in over ~4 frames, dropped cells decay as ghosts instead of vanishing), so detections no longer pop blocky or jumpy.
+- **Review fixes (two independent reviews, both PASS, no blockers):** GL.iNet — the RPC client now reuses one owned HTTP client instead of leaking one per call, `probe()` truly never throws (malformed address → failed result), an answered-but-not-4.x challenge reports reachable, firmware newer than 4.x is accepted-but-flagged-unverified; Tunnels & Feeds — ZeroTier shows NOT PROBED on web (was DOWN), WireGuard copy corrected (the stored join selects the transport), Cloudflare "no domain" note de-personalised, scan progress is indeterminate (no fake percentage), `setDiscoverySubnet` validates the CIDR itself; tripwire/heat — HeatSmoother keys floor on a 2 m grid (tracker step ≥ 2.5 m), BLE age clamps at 0, BLE scan errors show a short string instead of raw exception text; `applyZmetaJoin` zerotier/https branches and the ZMeta host/port setters now have unit tests.
+- **Verified in this workspace:** `flutter analyze` clean, full suite 1174/1174 (1134 v0.29.7 baseline + 40 new: GL.iNet router/crypt, Sensors/R&N/Tunnels & Feeds, tripwire layers, heat smoother, WireGuard/Tailscale detectors). NOT verified on-device/EUD; GL.iNet, WireGuard, Tailscale, Cloudflare, and ZeroTier live use awaits hardware/networks that do not exist yet.
 ## v0.30.0 — 2026-11-26 — Refined UI + motion, Hungarian stitching, Freezed sensor events, FL Chart dip series, tripwire notifications
 
 - **NEW: refined, mature UI (Jeremy's direction, 2026-11-25).** Dark near-black ground (#060809), hairline borders + 1px dividers, small uppercase section labels, one large numeric per panel, muted grey body text. Single warm-amber accent `#F3BF3E` (one named constant, one-line swap) used ONLY for the filled primary button (START/STOP, dark text) and the selected bottom-nav tab; everything else grey/white/green; status stays green/red/amber, with accent-amber (filled button / selected tab) kept apart from status-amber (dots/text/bars on the affected row) by context. The global button/nav/switch theme is rethemed to match (filled amber primary, grey/white outline, amber selected tab, green switch track when on); purple remains only in legacy screen-level accents (icons/chips/rows), not in the theme. Purple is no longer a constraint; dark theme is non-negotiable. New app icon: black-tri Australian Shepherd head (like Cooper) in amber/brown tones inside a dark rounded square (`assets/icon/outride_icon_1024.png`, Android mipmaps + Windows ICO regenerated); header lockup `[icon] OUTRIDE` (cap-height mark + 8 px gap) in the shared AppBar on the three main destinations; the old Cooper icon is preserved as `assets/icon/cooper_icon_linkedin_1024.png` — it stays the LinkedIn post asset. Tagline is now **"Protect the herd"** (README + Settings footer; the CHANGELOG's Nov 17 rename entry keeps the old tagline as history).
@@ -175,7 +408,7 @@ mesh users is unchanged.
   help copy in Settings now says so, and BLE 5 extended
   advertising is labeled platform-dependent. Never faked.
 - **Wi-Fi/BLE signature library — "what's around me" (opt-in,
-  default off).** New `lib/services/device_signatures.dart`: a
+  experimental, inert/unwired).** New `lib/services/device_signatures.dart`: a
   const built-in catalog matched against phone-visible Wi-Fi scan
   results and BLE advertisements, returning ranked candidate
   device classes with firing evidence. User-added signatures load
@@ -1032,10 +1265,10 @@ firmware compiles in all 5 flag configs (50-51% flash / 19-20% RAM).
 
 ### Firmware (ESP32 node)
 
-- LD2450 24 GHz mmWave radar support (`LD2450_ON`, default off).
+- LD2450 24 GHz mmWave radar support (`LD2450_ON`, experimental, inert/unwired).
 - GPS PPS time sync + position in beacons (always on, silent if absent).
-- ESP-NOW relay with dedup cache and TTL (default off).
-- MPU6050 IMU motion channel (default off) — carrier-motion context,
+- ESP-NOW relay with dedup cache and TTL (experimental, inert/unwired).
+- MPU6050 IMU motion channel (experimental, inert/unwired) — carrier-motion context,
   never an intrusion signal. All 5 flag combos compile.
 
 ### Operator interface

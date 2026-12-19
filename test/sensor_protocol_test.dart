@@ -178,6 +178,40 @@ void main() {
           o.timestamp.millisecondsSinceEpoch ~/ 1000);
     });
 
+    test('trust rides the round-trip: untrusted stays untrusted, '
+        'absent stays trusted', () {
+      // No `trust` field: trusted by default.
+      final trusted = SensorProtocol.parseUdpJson({
+        'type': 'sensor_obs',
+        'obs': 'BINARY',
+        'sensor': 'pir1',
+        'triggered': true,
+        't': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      }).observation;
+      expect(trusted, isNotNull);
+      expect(trusted!.untrusted, isFalse);
+      expect(SensorProtocol.toUdpJson(trusted)['trust'], 'trusted');
+      // `trust: "untrusted"` survives toUdpJson → parseUdpJson.
+      final untrusted = SensorProtocol.parseUdpJson({
+        'type': 'sensor_obs',
+        'obs': 'BINARY',
+        'sensor': 'lr20:fetch-ball',
+        'triggered': true,
+        'trust': 'untrusted',
+        'mmwave_trip': true,
+        't': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      }).observation;
+      expect(untrusted, isNotNull);
+      expect(untrusted!.untrusted, isTrue);
+      final reencoded = SensorProtocol.toUdpJson(untrusted);
+      expect(reencoded['trust'], 'untrusted');
+      final back =
+          SensorProtocol.parseUdpJson(reencoded).observation;
+      expect(back, isNotNull);
+      expect(back!.untrusted, isTrue);
+      expect(back.triggered, isTrue);
+    });
+
     test('wrong type / garbage → null, never throws', () {
       expect(
           SensorProtocol.parseUdpJson(

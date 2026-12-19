@@ -36,14 +36,15 @@ import 'outride_motion.dart';
 /// clip or overflow at any viewport width (see
 /// test/top_bar_pills_desktop_test.dart).
 class AppTopBar extends StatelessWidget {
-  const AppTopBar({super.key, required this.simulated});
+  const AppTopBar(
+      {super.key, required this.simulated, this.windowsHub = false});
 
   final bool simulated;
+  final bool windowsHub;
 
   @override
   Widget build(BuildContext context) {
-    final pillColor =
-        simulated ? OutrideColors.muted : OutrideColors.green;
+    final pillColor = simulated ? OutrideColors.muted : OutrideColors.green;
     return Row(
       children: [
         // Brand lockup: amber Aussie-head mark + OUTRIDE wordmark.
@@ -69,12 +70,19 @@ class AppTopBar extends StatelessWidget {
             ],
           ),
         ),
+        if (windowsHub) ...[
+          const SizedBox(width: 14),
+          const Text('PROTECT THE HERD · WINDOWS HUB',
+              style: TextStyle(
+                  fontSize: 10,
+                  letterSpacing: 2.2,
+                  color: OutrideColors.muted)),
+        ],
         const Spacer(),
         AnimatedContainer(
           duration: OutrideMotion.standard,
           curve: OutrideMotion.curve,
-          padding:
-              const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
           decoration: BoxDecoration(
             color: simulated
                 ? Colors.transparent

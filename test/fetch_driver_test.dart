@@ -155,13 +155,13 @@ void main() {
       expect(d.ingestedCount, 0);
     });
 
-    test('store caps at 100 events, newest first', () {
+    test('store caps at maxStored events, newest first', () {
       final d = FetchDriver();
-      for (var i = 0; i < 120; i++) {
+      for (var i = 0; i < FetchDriver.maxStored + 20; i++) {
         d.datagramForTest(_fusedMmwave);
       }
       expect(d.events.length, FetchDriver.maxStored);
-      expect(d.ingestedCount, 120);
+      expect(d.ingestedCount, FetchDriver.maxStored + 20);
     });
 
     test('poll returns no link samples (display-only, no tripwire)', () async {
@@ -178,6 +178,131 @@ void main() {
       expect(d.label, 'FETCH');
       expect(d.isImplemented, isTrue);
       expect(d.emptyHint, contains('UDP 49160'));
+    });
+  });
+
+  group('FetchDriver LR20 BINARY ingest', () {
+    const String binaryNoFix =
+        '{"type":"sensor_obs","obs":"BINARY","sensor":"lr20:fetch-ball",'
+        '"triggered":true,"zone":"fetch-ball","zone_label":"fetch-ball mmwave",'
+        '"t":1796000000,"mag_g":1.02,"mic_rms":31772.0,"ble_nearby":15,'
+        '"wifi_beacons":3,"sats":0,"lora":"LR20",'
+        '"accel_trip":false,"mic_trip":false,"mmwave_trip":true,'
+        '"ble_trip":false,"wifi_trip":false,'
+        '"bfi_trip":false,"bfi_armed":false,"bfi_rate_hz":0.0,'
+        '"source":"lr20-fetch","trust":"untrusted"}';
+
+    const String binaryFix =
+        '{"type":"sensor_obs","obs":"BINARY","sensor":"lr20:fetch-ball",'
+        '"triggered":true,"zone":"fetch-ball","zone_label":"fetch-ball ble",'
+        '"t":1796000000,"mag_g":1.05,"mic_rms":20000.0,"ble_nearby":18,'
+        '"wifi_beacons":2,"sats":7,"lora":"LR20",'
+        '"accel_trip":false,"mic_trip":false,"mmwave_trip":false,'
+        '"ble_trip":true,"wifi_trip":false,'
+        '"lat":35.123456,"lon":-79.012345,'
+        '"source":"lr20-fetch","trust":"untrusted"}';
+
+    test('BINARY no-fix datagram is ingested, marked UNTRUSTED', () {
+      final d = FetchDriver();
+      d.datagramForTest(binaryNoFix);
+      expect(d.ingestedCount, 1);
+      expect(d.lr20IngestedCount, 1);
+      expect(d.events.length, 1);
+      final e = d.events.first;
+      expect(e.mmwaveTrip, isTrue);
+      expect(e.gpsFix, isFalse);
+      expect(e.lat, isNull);
+      expect(e.untrusted, isTrue);
+      expect(e.source, 'lr20-fetch');
+      expect(d.hasUntrustedEvents, isTrue);
+      expect(d.latestTripped(FetchTripSensor.mmwave), isTrue);
+    });
+
+    test('BINARY fix datagram carries position; a later no-fix '
+        'datagram clears it', () {
+      final d = FetchDriver();
+      d.datagramForTest(binaryFix);
+      expect(d.latestGps!.gpsFix, isTrue);
+      expect(d.latestGps!.lat, closeTo(35.123456, 1e-6));
+      expect(d.events.first.bleTrip, isTrue);
+      d.datagramForTest(binaryNoFix);
+      expect(d.latestGps!.gpsFix, isFalse);
+      expect(d.latestGps!.lat, isNull);
+      expect(d.latestGps!.lon, isNull);
+    });
+
+    test('each trip bool lands on its own sensor via BINARY', () {
+      final trips = ['accel_trip', 'mic_trip', 'mmwave_trip', 'ble_trip',
+        'wifi_trip'];
+      for (final trip in trips) {
+        final d = FetchDriver();
+        final j = '{"type":"sensor_obs","obs":"BINARY",'
+            '"sensor":"lr20:fetch-ball","triggered":true,'
+            '"accel_trip":false,"mic_trip":false,"mmwave_trip":false,'
+            '"ble_trip":false,"wifi_trip":false,'
+            '"$trip":true}';
+        d.datagramForTest(j);
+        expect(d.ingestedCount, 1, reason: trip);
+        expect(d.events.first.anyTrip, isTrue, reason: trip);
+      }
+    });
+
+    test('BFI-only BINARY ingests as no-trip — BFI never trips', () {
+      final d = FetchDriver();
+      d.datagramForTest(
+          '{"type":"sensor_obs","obs":"BINARY","sensor":"lr20:fetch-ball",'
+          '"triggered":true,"accel_trip":false,"mic_trip":false,'
+          '"mmwave_trip":false,"ble_trip":false,"wifi_trip":false,'
+          '"bfi_trip":true,"bfi_armed":true,"bfi_rate_hz":4.5}');
+      expect(d.ingestedCount, 1);
+      expect(d.malformedCount, 0);
+      expect(d.events.first.anyTrip, isFalse);
+      expect(d.lastTripAt(FetchTripSensor.mmwave), isNull);
+    });
+
+    test('malformed LR20 BINARY datagrams count malformed, never throw',
+        () {
+      final d = FetchDriver();
+      // `triggered` garbage.
+      d.datagramForTest(
+          '{"type":"sensor_obs","obs":"BINARY","sensor":"lr20:fetch-ball",'
+          '"triggered":["yes"]}');
+      // Partial position.
+      d.datagramForTest(
+          '{"type":"sensor_obs","obs":"BINARY","sensor":"lr20:fetch-ball",'
+          '"triggered":true,"lat":35.0}');
+      // Non-numeric coordinate.
+      d.datagramForTest(
+          '{"type":"sensor_obs","obs":"BINARY","sensor":"lr20:fetch-ball",'
+          '"triggered":true,"lat":"north","lon":-79.0}');
+      expect(d.malformedCount, 3);
+      expect(d.ingestedCount, 0);
+      expect(d.events, isEmpty);
+    });
+
+    test('other sensors\' BINARY datagrams pass by silently', () {
+      final d = FetchDriver();
+      d.datagramForTest(
+          '{"type":"sensor_obs","obs":"BINARY","sensor":"pir1",'
+          '"triggered":true}');
+      d.datagramForTest(
+          '{"type":"sensor_obs","obs":"BINARY","sensor":"lr20:other-ball",'
+          '"triggered":true}');
+      expect(d.ingestedCount, 0);
+      expect(d.malformedCount, 0);
+      expect(d.events, isEmpty);
+      expect(d.hasUntrustedEvents, isFalse);
+    });
+
+    test('bench FUSED and LR20 BINARY mix in one store, newest first',
+        () {
+      final d = FetchDriver();
+      d.datagramForTest(_fusedMmwave);
+      d.datagramForTest(binaryFix);
+      expect(d.ingestedCount, 2);
+      expect(d.lr20IngestedCount, 1);
+      expect(d.events.first.untrusted, isTrue);
+      expect(d.events.last.untrusted, isFalse);
     });
   });
 }

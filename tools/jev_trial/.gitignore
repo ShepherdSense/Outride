@@ -1,0 +1,4 @@
+data/
+checkpoint.json
+checkpoint.pt
+__pycache__/

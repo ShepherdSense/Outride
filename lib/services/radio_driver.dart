@@ -78,6 +78,7 @@ class DriverStatus {
     required this.enabled,
     this.lastPoll,
     this.linkCount = 0,
+    this.eventsHeard = 0,
     this.error,
   });
 
@@ -86,6 +87,7 @@ class DriverStatus {
   final bool enabled;
   DateTime? lastPoll;
   int linkCount;
+  int eventsHeard;
   String? error;
 }
 
@@ -120,6 +122,11 @@ abstract class RadioDriver {
   /// permanently poison deployment health (dashboard red, coverage
   /// degraded or blind) even while its own data is flowing.
   bool get emptyPollIsError => true;
+
+  /// Events actually heard from the hardware (listen-only
+  /// drivers like Fetch emit no LinkSamples, so linkCount can
+  /// never prove life). 0 = nothing heard yet.
+  int get eventsHeard => 0;
 
   /// Longest a sample from this driver may age before it stops counting
   /// as live evidence. Null = derive from the poll interval (default).
@@ -1489,6 +1496,21 @@ class SdrDriver extends RadioDriver {
     _lastSweepAt = null;
   }
 }
+
+/// Driver ids whose [driverFor] ignores the config address entirely:
+/// they listen (UDP 49160 hub / webhook) instead of dialling an
+/// address. 'mpu5'/'harris' also ignore it but are unimplemented, so
+/// they never reach the add form. The RadiosNetworksScreen add-radio
+/// form uses this set to skip its empty-address rejection — picking
+/// FETCH used to show "Enter the radio address (IP)" and add nothing,
+/// which read as a broken button. Every other driver id still requires
+/// an address (silvus, sdr, kraken, meshtastic).
+const Set<String> addresslessDriverIds = {
+  'fetch',
+  'sensor',
+  'esp32',
+  'camera',
+};
 
 /// Build a driver from a config. Throws for unimplemented families.
 RadioDriver driverFor(RadioConfig config) {

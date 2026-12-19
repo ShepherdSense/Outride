@@ -50,7 +50,7 @@ List<double> extractDisturbanceFeatures({
     v += (d - mean) * (d - mean);
   }
   final std = sqrt(v / n);
-  final preN = max(2, n ~/ 5);
+  final preN = min(n, max(2, n ~/ 5));
   var preSum = 0.0;
   for (var i = 0; i < preN; i++) {
     preSum += dips[i];

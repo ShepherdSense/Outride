@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/link_sample.dart';
+import '../services/drone_type_classifier.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
 
@@ -22,7 +23,10 @@ class EvidenceSheet extends StatelessWidget {
     final window =
         history.where((s) => s.timestamp.isAfter(start) && s.timestamp.isBefore(end)).toList();
 
-    return SafeArea(
+    return ConstrainedBox(
+      constraints:
+          BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.85),
+      child: SingleChildScrollView(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
         child: Column(
@@ -59,6 +63,16 @@ class EvidenceSheet extends StatelessWidget {
             if (event.aiLabel != null)
               _row('AI GUESS',
                   '${event.aiLabel} (${((event.aiConfidence ?? 0) * 100).toStringAsFixed(0)}% conf, synthetic-trained)'),
+            if (event.droneType != null)
+              _row(
+                  'ML TYPE GUESS',
+                  event.droneTypeConfidence == null
+                      ? '${droneTypeDisplayLabel(event.droneType!)} (synthetic-trained)'
+                      : formatDroneTypeGuess(
+                          event.droneType!, event.droneTypeConfidence!)),
+            if (event.likelyNoise)
+              _row('LIKELY NOISE',
+                  'Yes — check before acting (noise score ${((event.noiseScore ?? 0) * 100).toStringAsFixed(0)}%)'),
             _evidenceSection(
               state,
               'RF SIGNATURES',
@@ -123,6 +137,7 @@ class EvidenceSheet extends StatelessWidget {
             ),
           ],
         ),
+      ),
       ),
     );
   }

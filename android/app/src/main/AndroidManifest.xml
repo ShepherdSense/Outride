@@ -1,8 +1,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Camera: QR scan of ZMeta invite codes only (join dialog).
-         Nothing is recorded or uploaded; frames are decoded on-device. -->
+    <!-- Camera: QR scan of ZMeta invite codes (join dialog), plus
+         the operator-enabled EUD camera sensor (Dec 15 2026,
+         experimental): only while the operator has explicitly
+         enabled it, under a camera foreground service with a
+         persistent notification + system privacy indicator.
+         Never auto-started. See docs/eud-camera.md. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- EUD camera foreground service type (Android 14+ requires
+         this beside FOREGROUND_SERVICE for type=camera). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <!-- Keeps analysis/streaming alive screen-off while the EUD
+         camera service runs (held only by that service, released
+         on stop). Battery cost is stated in the enable UI. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- CoT multicast ingest: without a MulticastLock most Android Wi-Fi
@@ -28,6 +39,10 @@
     <!-- BLE scan for nearby wireless devices (passive scan only). -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Chat harness mic (v0.32.0): on-device speech recognition via
+         the OS recognizer. Audio is recognized on the device for one
+         command at a time; nothing is recorded or uploaded. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 802.11mc RTT ranging and Wi-Fi Aware discovery (Android 13+). -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
@@ -36,6 +51,7 @@
         android:label="Outride"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:usesCleartextTraffic="true">
@@ -78,6 +94,14 @@
             android:name=".FleetForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- EUD camera sensor (experimental): CameraX analysis +
+             ML Kit coarse-class detection + MJPEG, only while
+             explicitly enabled by the operator. Not exported;
+             stop action lives on its persistent notification. -->
+        <service
+            android:name=".EudCameraService"
+            android:exported="false"
+            android:foregroundServiceType="camera" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

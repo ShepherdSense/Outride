@@ -28,6 +28,10 @@ import '../services/esp32_driver.dart';
 import '../services/node_udp_hub.dart';
 import '../services/camera_driver.dart';
 import '../services/confidence_merger.dart';
+import '../services/ados_feed.dart';
+import '../services/mayara_feed.dart';
+import '../services/aryaos_cot.dart';
+import '../services/cooperative_feed.dart';
 import '../services/cot_listener.dart';
 import '../services/cot_publisher.dart';
 import '../services/geo_projection.dart';
@@ -41,8 +45,14 @@ import '../services/tripwire_notifications.dart';
 import '../services/voice_alert_service.dart';
 import '../models/sensor_observation.dart';
 import '../services/recorder.dart';
+import '../services/bench_record.dart';
+import '../services/experimental_build.dart';
+import '../services/feed_client.dart';
+import '../services/feed_server.dart';
 import '../services/replay_driver.dart';
 import '../services/ai_classifier.dart';
+import '../services/drone_type_classifier.dart';
+import '../services/noise_filter.dart';
 import '../services/track_stitcher.dart';
 import '../services/zmeta_adapter.dart';
 import '../services/zmeta_https_ingest.dart';
@@ -51,6 +61,7 @@ import '../services/zmeta_pairing.dart'
     show zmetaIsUsableIngestUrl, zmetaIsValidIpv4, zmetaParseTarget;
 import '../services/cloudflare_auto.dart';
 import '../services/zerotier_detect.dart';
+import '../services/wireguard_detect.dart';
 import '../utils/node_ids.dart';
 import '../services/wifi_aware.dart';
 import '../services/wifi_rtt.dart';
@@ -62,14 +73,16 @@ import '../services/remote_id.dart';
 import '../services/remote_id_service.dart';
 import '../services/device_signatures.dart';
 import '../services/hunt_tracker.dart';
-import '../services/offline_map_source.dart';
-import '../services/tile_pack_store.dart';
-import '../services/web_tile_loader.dart';
+import '../services/arcgis_services.dart';
 import '../services/phone_tier.dart';
 import '../services/device_autoconnect.dart';
 import '../services/fleet_service.dart';
 import '../services/fleet_chat.dart';
 import '../services/fleet_chat_service.dart';
+import '../services/home_discovery.dart';
+import '../services/plugin_probe.dart';
+import '../services/universal_camera_hub.dart';
+import '../services/tailscale_detect.dart';
 
 /// Short display ID: strips the driver namespace (`silvus:90550` → `90550`).
 /// (Moved to utils/node_ids.dart; re-exported here for existing callers.)
@@ -149,6 +162,14 @@ class AppSettings {
     this.cotCallsignPrefix = 'OUTRIDE-',
     this.cotAirTypeThreshold = 0.5,
     this.cotListenEnabled = false,
+    this.aryaosEnabled = false,
+    this.sparrowEnabled = false,
+    this.airspaceEnabled = false,
+    this.remoteIdSentinelEnabled = false,
+    this.adosEnabled = false,
+    this.adosHost = '',
+    this.mayaraEnabled = false,
+    this.mayaraHost = '',
     this.cotListenMulticastGroup = '239.2.3.1',
     this.cotListenMulticastPort = 6969,
     this.cotListenWindowSeconds = 60,
@@ -170,7 +191,7 @@ class AppSettings {
     this.sdrAutoStation = false,
     this.phoneTierEnabled = true,
     this.deviceSignaturesEnabled = false,
-    this.tileSourceId = 'osm_standard',
+    this.arcgisApiKey = '',
   });
 
   String radioIp;
@@ -303,6 +324,44 @@ class AppSettings {
   /// into the gated merger as upgrade-only corroboration.
   bool cotListenEnabled;
 
+  /// AryaOS cooperative-track ingest (EXPERIMENTAL, 2026-12-11):
+  /// ADS-B / AIS / Remote ID / DJI DroneID tracks an AryaOS
+  /// gateway republishes as CoT on the listen multicast group.
+  /// Receive-only, corroboration-only: cooperative broadcasts
+  /// corroborate/upgrade a track, never create or veto one, and
+  /// an RF-silent drone emits none of these. Off by default
+  /// (a new sensor stays opt-in). Shares the CoT listen socket.
+  bool aryaosEnabled;
+
+  /// Sparrow DroneID cooperative CoT ingest (EXPERIMENTAL,
+  /// 2026-12-11): Remote ID/DroneID broadcasts a Sparrow receiver
+  /// republishes as CoT on the listen group. Receive-only,
+  /// corroboration-only, default off. Shares the CoT socket.
+  bool sparrowEnabled;
+
+  /// AIRSPACE dongle bridge feed (EXPERIMENTAL): cooperative_track
+  /// datagrams from the serial bridge on UDP 49160. Default off.
+  bool airspaceEnabled;
+
+  /// remoteid-sentinel sidecar feed + advisory grading
+  /// (EXPERIMENTAL). Default off.
+  bool remoteIdSentinelEnabled;
+
+  /// Altnautica ADOS read-only HTTP poll (EXPERIMENTAL). Default
+  /// off; host operator-entered; API key in secure storage only,
+  /// never in settings JSON.
+  bool adosEnabled;
+  String adosHost;
+
+  /// Mayara marine-radar ARPA ingest (EXPERIMENTAL, 2026-12-12).
+  /// GET-only poll of the Signal K Radar API target list;
+  /// receive-only (never controls or transmits through the
+  /// radar), corroboration-only, default off. In simulated mode
+  /// the feed synthesizes labeled SIMULATED tracks and touches
+  /// no network. Not hardware-verified.
+  bool mayaraEnabled;
+  String mayaraHost;
+
   /// Listen-side multicast destination (operator-tunable, like the
   /// emit side). Defaults match the emit default group/port.
   String cotListenMulticastGroup;
@@ -386,9 +445,10 @@ class AppSettings {
 
   /// Selected keyless tile source id (v0.26.0 offline-maps
   /// pattern). Default 'osm_standard' (OpenStreetMap Standard).
-  /// Unknown ids fall back to the default via [selectTileSource];
-  /// keyed providers are never built in.
-  String tileSourceId;
+
+  /// Operator-supplied ArcGIS key, in-memory only: loaded from
+  /// secure storage, NEVER serialized to settings JSON.
+  String arcgisApiKey;
 
   TripwireConfig get tripwireConfig => TripwireConfig(
         baselineWindow: baselineWindow,
@@ -405,6 +465,14 @@ class AppSettings {
         // back to the constructor default.
         'simulatedMode': simulatedMode,
         'autoConnectSilvusUsb': autoConnectSilvusUsb,
+        // Detector fields (v0.32.0 chat harness): these were settable
+        // in Settings but never written here, so a threshold change
+        // was lost on restart. Now persisted like the rest.
+        'pollInterval': pollInterval,
+        'dipThreshold': dipThreshold,
+        'confirmPolls': confirmPolls,
+        'baselineWindow': baselineWindow,
+        'wifiDipThresholdDb': wifiDipThresholdDb,
         'zmetaEnabled': zmetaEnabled,
         'zmetaHost': zmetaHost,
         'zmetaPort': zmetaPort,
@@ -435,6 +503,14 @@ class AppSettings {
         'cotCallsignPrefix': cotCallsignPrefix,
         'cotAirTypeThreshold': cotAirTypeThreshold,
         'cotListenEnabled': cotListenEnabled,
+        'aryaosEnabled': aryaosEnabled,
+        'sparrowEnabled': sparrowEnabled,
+        'airspaceEnabled': airspaceEnabled,
+        'remoteIdSentinelEnabled': remoteIdSentinelEnabled,
+        'adosEnabled': adosEnabled,
+        'adosHost': adosHost,
+        'mayaraEnabled': mayaraEnabled,
+        'mayaraHost': mayaraHost,
         'cotListenMulticastGroup': cotListenMulticastGroup,
         'cotListenMulticastPort': cotListenMulticastPort,
         'cotListenWindowSeconds': cotListenWindowSeconds,
@@ -456,7 +532,6 @@ class AppSettings {
         'sdrAutoStation': sdrAutoStation,
         'phoneTierEnabled': phoneTierEnabled,
         'deviceSignaturesEnabled': deviceSignaturesEnabled,
-        'tileSourceId': tileSourceId,
       };
 
   void applyJson(Map<String, dynamic> j) {
@@ -467,6 +542,18 @@ class AppSettings {
     if (sm is bool) simulatedMode = sm;
     final ac = j['autoConnectSilvusUsb'];
     if (ac is bool) autoConnectSilvusUsb = ac;
+    // Detector fields (v0.32.0 chat harness persistence fix — see
+    // toJson). Unknown/malformed values keep the defaults.
+    final pi = j['pollInterval'];
+    if (pi is num) pollInterval = pi.clamp(0.1, 60.0).toDouble();
+    final dt = j['dipThreshold'];
+    if (dt is num) dipThreshold = dt.clamp(3.0, 12.0).toDouble();
+    final cp = j['confirmPolls'];
+    if (cp is int) confirmPolls = cp.clamp(1, 5);
+    final bw = j['baselineWindow'];
+    if (bw is int) baselineWindow = bw.clamp(30, 600);
+    final wt = j['wifiDipThresholdDb'];
+    if (wt is num) wifiDipThresholdDb = wt.clamp(3.0, 12.0).toDouble();
     final sa = j['sdrAutoStation'];
     if (sa is bool) sdrAutoStation = sa;
     final e = j['zmetaEnabled'];
@@ -594,6 +681,24 @@ class AppSettings {
     }
     final cotListen = j['cotListenEnabled'];
     if (cotListen is bool) cotListenEnabled = cotListen;
+    final aryaosOn = j['aryaosEnabled'];
+    if (aryaosOn is bool) aryaosEnabled = aryaosOn;
+    final sparrowOn = j['sparrowEnabled'];
+    if (sparrowOn is bool) sparrowEnabled = sparrowOn;
+    final airspaceOn = j['airspaceEnabled'];
+    if (airspaceOn is bool) airspaceEnabled = airspaceOn;
+    final sentinelOn = j['remoteIdSentinelEnabled'];
+    if (sentinelOn is bool) remoteIdSentinelEnabled = sentinelOn;
+    final adosOn = j['adosEnabled'];
+    if (adosOn is bool) adosEnabled = adosOn;
+    final adosHostV = j['adosHost'];
+    if (adosHostV is String) adosHost = adosHostV;
+    final mayaraOn = j['mayaraEnabled'];
+    if (mayaraOn is bool) mayaraEnabled = mayaraOn;
+    final mayaraHostV = j['mayaraHost'];
+    if (mayaraHostV is String) {
+      mayaraHost = MayaraFeed.sanitizeHost(mayaraHostV);
+    }
     final cotListenGroup = j['cotListenMulticastGroup'];
     if (cotListenGroup is String && cotListenGroup.isNotEmpty) {
       cotListenMulticastGroup = cotListenGroup;
@@ -638,8 +743,6 @@ class AppSettings {
     if (pt is bool) phoneTierEnabled = pt;
     final ds = j['deviceSignaturesEnabled'];
     if (ds is bool) deviceSignaturesEnabled = ds;
-    final tsid = j['tileSourceId'];
-    if (tsid is String && tsid.isNotEmpty) tileSourceId = tsid;
     double? lat(String k) {
       final v = j[k];
       if (v is num) {
@@ -724,6 +827,10 @@ class AppState extends ChangeNotifier {
   /// Production passes nothing and gets the real probe.
   /// [zerotierProbe] is the same seam for the ZeroTier tunnel check:
   /// production lists the real interfaces, tests inject true/false.
+  /// [wireguardProbe] / [wireguardAddressProbe] are the same seams
+  /// for the WireGuard tunnel check (detection only — the probe never
+  /// flips the transport): production lists the real interfaces,
+  /// tests inject true/false and an address.
   /// [isWebOverride] is the same seam for the web sim force (tests
   /// only): production passes nothing and gets the real kIsWeb. The
   /// public web sim always runs simulated — it has no radios — so
@@ -732,14 +839,27 @@ class AppState extends ChangeNotifier {
   AppState({
     Future<bool?> Function(String url)? cloudflareProbe,
     Future<bool?> Function()? zerotierProbe,
+    Future<bool?> Function()? wireguardProbe,
+    Future<String?> Function()? wireguardAddressProbe,
     bool? isWebOverride,
+
+    /// Test seam: supply a [HomeDiscovery] with fake hub/watcher
+    /// fns instead of the production one (which binds UDP 49160).
+    /// Production passes nothing and gets the real coordinator.
+    HomeDiscovery? homeDiscoveryOverride,
   })  : _cloudflareProbe = cloudflareProbe ?? probeCloudflareIngest,
         _zerotierProbe = zerotierProbe ?? zerotierTunnelUp,
+        _wireguardProbe = wireguardProbe ?? wireguardTunnelUp,
+        _wireguardAddressProbe =
+            wireguardAddressProbe ?? wireguardLocalAddress,
+        _homeDiscoveryOverride = homeDiscoveryOverride,
         _isWeb = isWebOverride ?? kIsWeb {
-    // v0.29.7: the web sim always runs simulated. Force it now so the
-    // first frame is right even before the async settings load; the
-    // load re-applies the same force after reading stored settings.
-    if (_isWeb) settings.simulatedMode = true;
+    // v0.29.7: the PUBLIC web sim always runs simulated. Force it now
+    // so the first frame is right even before the async settings load;
+    // the load re-applies the same force after reading stored settings.
+    // The EXPERIMENTAL web build is exempt: it is a live-feed client
+    // (default LIVE, simulated only as an explicit toggle).
+    if (_isWeb && !kIsExperimentalBuild) settings.simulatedMode = true;
     _tripwire.attachAdaptiveBaseline(_adaptive);
     _loadLayout();
     _loadGpsOrigin();
@@ -748,6 +868,11 @@ class AppState extends ChangeNotifier {
     _initCameraDriver();
     _wireSkydio();
     _radiosReady = _loadRadios();
+    // Home discovery: passive announce listening + USB watchers +
+    // remembered devices, from boot — the home page lists gear
+    // before Start is ever hit. The web sim has no UDP socket, so
+    // it keeps the remembered rows only (see _initHomeDiscovery).
+    _initHomeDiscovery();
     // v0.26.0: user signatures load in the background; missing
     // file = built-in catalog only, never a boot failure.
     unawaited(loadUserSignatures());
@@ -758,6 +883,8 @@ class AppState extends ChangeNotifier {
     unawaited(_initFleet());
     // Fire-and-forget: events simply carry no AI label until it lands.
     DisturbanceClassifier.load().then((c) => _classifier = c);
+    DroneTypeClassifier.load().then((c) => _droneTypeClassifier = c);
+    NoiseFilter.load().then((f) => _noiseFilter = f);
     TrackStitcher.load().then((s) => _stitcher = s);
   }
 
@@ -768,6 +895,15 @@ class AppState extends ChangeNotifier {
   /// ZeroTier tunnel probe (see the constructor doc): the real
   /// [zerotierTunnelUp] in production, an injected fake in tests.
   final Future<bool?> Function() _zerotierProbe;
+
+  /// WireGuard tunnel probe (see the constructor doc): the real
+  /// [wireguardTunnelUp] in production, an injected fake in tests.
+  final Future<bool?> Function() _wireguardProbe;
+
+  /// WireGuard tunnel-address probe (see the constructor doc): the
+  /// real [wireguardLocalAddress] in production, an injected fake in
+  /// tests.
+  final Future<String?> Function() _wireguardAddressProbe;
 
   /// Whether this is the web build (see the constructor doc): the real
   /// [kIsWeb] in production, an injected value in tests.
@@ -794,15 +930,59 @@ class AppState extends ChangeNotifier {
   /// and would stuff the baseline with duplicates.
   final Map<String, DateTime> _lastSampleTs = {};
 
+  DateTime? _lastNotify;
+  bool _notifyTrailScheduled = false;
+
+  /// Frame-coalesced notify: first call in a burst is synchronous
+  /// (tests + alert paths unchanged); bursts inside 16 ms collapse to
+  /// one trailing notify on the next frame so a poll storm can't
+  /// rebuild every screen listener dozens of times per frame on the
+  /// UI isolate. A post-frame callback, not a Timer: a 16 ms timer
+  /// outlived widget-tree disposal in tests (and could fire after
+  /// shutdown began in the app) whenever AppState itself was not
+  /// disposed first — the frame callback is bound to the frame the
+  /// rebuild would land in anyway, and dispose() drops it.
   @override
   void notifyListeners() {
     if (_disposed) return;
+    final now = DateTime.now();
+    final last = _lastNotify;
+    if (last != null && now.difference(last).inMilliseconds < 16) {
+      if (!_notifyTrailScheduled) {
+        _notifyTrailScheduled = true;
+        void trail() {
+          _notifyTrailScheduled = false;
+          if (_disposed) return;
+          _lastNotify = DateTime.now();
+          super.notifyListeners();
+        }
+
+        try {
+          WidgetsBinding.instance.addPostFrameCallback((_) => trail());
+          WidgetsBinding.instance.scheduleFrame();
+        } catch (_) {
+          // No binding (plain unit test / headless surface): a
+          // microtask still collapses the synchronous burst.
+          scheduleMicrotask(trail);
+        }
+      }
+      return;
+    }
+    _lastNotify = now;
     super.notifyListeners();
   }
 
   /// Embedded disturbance classifier (tiny trained net). Null until the
   /// bundled model asset loads — or if the asset is missing.
   DisturbanceClassifier? _classifier;
+
+  /// Embedded drone-type classifier (tiny trained net). Null until the
+  /// bundled model asset loads — or if the asset is missing.
+  DroneTypeClassifier? _droneTypeClassifier;
+
+  /// Embedded false-alarm / noise filter (tiny trained net). Null until
+  /// the bundled model asset loads — or if the asset is missing.
+  NoiseFilter? _noiseFilter;
 
   /// ZMeta emit-only exporter. Created lazily on first use so a disabled
   /// export path holds no socket.
@@ -906,12 +1086,6 @@ class AppState extends ChangeNotifier {
   /// off — connect by hand), or 'unavailable' (web: no probe).
   /// Runtime-only.
   String cloudflarePathReason = 'not configured';
-
-  /// Last feed-server start result (address label or `ERROR: ...`).
-  /// The live feed server runs on the experimental branch only, so on
-  /// main this stays `'off'` — the field exists so the Settings
-  /// experimental banner (which reads it) compiles on both trees.
-  String feedServerStatus = 'off';
 
   /// Cloudflare auto-path evaluation: probe the stored ingest host and
   /// select the transport per [selectZmetaTransport].
@@ -1151,6 +1325,43 @@ class AppState extends ChangeNotifier {
     return zerotierPathActive;
   }
 
+  /// WireGuard tunnel status (v0.30.1, Tunnels & Feeds): null until
+  /// the first probe runs (and on web, where there is no tunnel to
+  /// see — null means "not probed", never "down"), true when a local
+  /// address in 10.99.0.0/24 was seen, false when none was.
+  /// Runtime-only; not persisted.
+  bool? wireguardTunnelDetected;
+
+  /// The device's own WireGuard tunnel address when the tunnel is up,
+  /// else null. Runtime-only; not persisted.
+  String? wireguardDetectedAddress;
+
+  /// WireGuard tunnel re-evaluation: recognize the tunnel and report
+  /// it — detection ONLY, never a transport flip. A stored WireGuard
+  /// join already owns the transport; this evaluation only answers
+  /// "is the WireGuard app's tunnel up right now" for the Tunnels &
+  /// Feeds screens. Runs once at boot (from _loadZmetaSettings) and
+  /// on demand from the WireGuard detail screen's Re-check button.
+  /// Never throws and never blocks startup — callers always use
+  /// unawaited. Fail-open: a failed probe leaves the previous status
+  /// alone and the next re-check tries again.
+  Future<void> evaluateWireguardPath() async {
+    if (_disposed) return;
+    final detected = await _wireguardProbe();
+    if (_disposed) return;
+    final address =
+        detected == true ? await _wireguardAddressProbe() : null;
+    if (_disposed) return;
+    final wasDetected = wireguardTunnelDetected;
+    final wasAddress = wireguardDetectedAddress;
+    wireguardTunnelDetected = detected;
+    wireguardDetectedAddress = address;
+    if (wireguardTunnelDetected != wasDetected ||
+        wireguardDetectedAddress != wasAddress) {
+      notifyListeners();
+    }
+  }
+
   /// Last known phone position (best-effort cache). Refreshed whenever
   /// the operator captures a node position and periodically while ZMeta
   /// export is on, so per-observation geo and the heartbeat move with a
@@ -1347,9 +1558,28 @@ class AppState extends ChangeNotifier {
   /// enabled.
   CotListener? _cotListener;
 
-  /// Device auto-connect coordinator (Silvus USB today; more families
-  /// as their drivers land). Null when disabled or simulated.
-  DeviceAutoConnect? _autoConnect;
+  /// Home discovery coordinator: passive UDP 49160 announce
+  /// listening + family watchers + remembered devices, merged into
+  /// the one list the home page renders ([homeDevices]). Created in
+  /// the constructor (or injected by tests); started by
+  /// [_initHomeDiscovery]. Never null after construction.
+  late final HomeDiscovery homeDiscovery;
+
+  /// Test seam (see the constructor): an injected [HomeDiscovery].
+  final HomeDiscovery? _homeDiscoveryOverride;
+
+  /// Home-page one-tap LAN scan state (see [scanNetworkForHome]).
+  bool homeScanning = false;
+  String? homeScanError;
+
+  /// Tailscale tunnel probe result (see [checkTailscale]). Null
+  /// until the first check — the probe is on-demand, mirroring the
+  /// Tunnels & Feeds detail screen. Runtime-only; not persisted.
+  bool? tailscaleTunnelDetected;
+
+  /// The device's own Tailscale address when the tunnel is up, else
+  /// null. Runtime-only; not persisted.
+  String? tailscaleDetectedAddress;
 
   /// Stable CoT track identity: the deterministic tracker follows a
   /// single mover, so one uid per mesh (OUTRIDE-mover-1 via the
@@ -1413,7 +1643,12 @@ class AppState extends ChangeNotifier {
       unawaited(_cotPublisher?.connectNow());
     }
     final listener = _cotListener;
-    if (settings.cotListenEnabled) {
+    // The listen socket serves both ingest paths: PREDATOR-style
+    // emitters and AryaOS cooperative tracks. Either toggle holds
+    // the socket open; each collection gates on its own flag.
+    if (settings.cotListenEnabled ||
+        settings.aryaosEnabled ||
+        settings.sparrowEnabled) {
       final configChanged = listener == null ||
           listener.config.emitterPrefix != settings.cotEmitterPrefix ||
           listener.config.coincidenceRadiusM !=
@@ -1422,6 +1657,9 @@ class AppState extends ChangeNotifier {
               settings.cotListenMulticastGroup ||
           listener.config.multicastPort != settings.cotListenMulticastPort ||
           listener.config.windowSeconds != settings.cotListenWindowSeconds ||
+          listener.config.cooperativeEnabled != settings.aryaosEnabled ||
+          listener.config.sparrowEnabled != settings.sparrowEnabled ||
+          listener.config.emitterEnabled != settings.cotListenEnabled ||
           listener.config.allowedSources.join(',') !=
               CotListenerConfig.parseSources(settings.trustedSources)
                   .join(',');
@@ -1440,6 +1678,9 @@ class AppState extends ChangeNotifier {
             coincidenceRadiusM: settings.cotCoincidenceRadiusM,
             allowedSources:
                 CotListenerConfig.parseSources(settings.trustedSources),
+            cooperativeEnabled: settings.aryaosEnabled,
+            sparrowEnabled: settings.sparrowEnabled,
+            emitterEnabled: settings.cotListenEnabled,
           ),
           // Skydio P1: friendly-platform ingest rides the SAME
           // socket. The matcher reads the live friendly registry, so
@@ -1490,6 +1731,268 @@ class AppState extends ChangeNotifier {
     settings.cotListenEnabled = v;
     await _saveSettings();
     await _configureCot();
+    notifyListeners();
+  }
+
+  /// AryaOS cooperative-track toggle (EXPERIMENTAL): shares the
+  /// CoT listen socket; corroboration-only, receive-only.
+  Future<void> setAryaosEnabled(bool v) async {
+    settings.aryaosEnabled = v;
+    await _saveSettings();
+    await _configureCot();
+    notifyListeners();
+  }
+
+  Future<void> setSparrowEnabled(bool v) async {
+    settings.sparrowEnabled = v;
+    await _saveSettings();
+    await _configureCot();
+    notifyListeners();
+  }
+
+  // ---- Cooperative UDP feeds + ADOS (EXPERIMENTAL) --------------
+  final CooperativeFeedStore cooperativeFeedStore =
+      CooperativeFeedStore();
+  late final CooperativeFeedService cooperativeFeed =
+      CooperativeFeedService(cooperativeFeedStore)
+        ..onUpdate = () {
+          if (!_disposed) notifyListeners();
+        };
+  AdosFeed? _adosFeed;
+  AdosFeed? get adosFeed => _adosFeed;
+
+  Future<void> _configureCooperativeFeeds() async {
+    await cooperativeFeed.configure({
+      if (settings.airspaceEnabled) CoopFeed.airspace,
+      if (settings.remoteIdSentinelEnabled)
+        CoopFeed.remoteIdSentinel,
+    });
+  }
+
+  Future<void> setAirspaceEnabled(bool v) async {
+    settings.airspaceEnabled = v;
+    await _saveSettings();
+    await _configureCooperativeFeeds();
+    notifyListeners();
+  }
+
+  Future<void> setRemoteIdSentinelEnabled(bool v) async {
+    settings.remoteIdSentinelEnabled = v;
+    await _saveSettings();
+    await _configureCooperativeFeeds();
+    notifyListeners();
+  }
+
+  int _adosConfigureGen = 0;
+
+  Future<void> _configureAdos() async {
+    final gen = ++_adosConfigureGen;
+    _adosFeed?.stop();
+    _adosFeed = null;
+    if (!settings.adosEnabled) return;
+    final key = await AdosFeed.loadKey();
+    // Generation guard (review B2): overlapping configures must
+    // not strand an orphan poller holding the key.
+    if (_disposed || gen != _adosConfigureGen ||
+        !settings.adosEnabled) {
+      return;
+    }
+    _adosFeed = AdosFeed(host: settings.adosHost, apiKey: key)
+      ..onUpdate = () {
+        if (!_disposed) notifyListeners();
+      }
+      ..start();
+  }
+
+  Future<void> setAdosEnabled(bool v) async {
+    settings.adosEnabled = v;
+    await _saveSettings();
+    await _configureAdos();
+    notifyListeners();
+  }
+
+  Future<void> setAdosHost(String v) async {
+    settings.adosHost = v
+        .trim()
+        .replaceFirst(RegExp(r'^https?://'), '')
+        .replaceAll(RegExp(r'/.*$'), '');
+    await _saveSettings();
+    await _configureAdos();
+    notifyListeners();
+  }
+
+  /// API key goes to secure storage only — never settings JSON.
+  Future<void> setAdosApiKey(String v) async {
+    await AdosFeed.saveKey(v);
+    await _configureAdos();
+    notifyListeners();
+  }
+
+  MayaraFeed? _mayaraFeed;
+  MayaraFeed? get mayaraFeed => _mayaraFeed;
+
+  void _configureMayara() {
+    _mayaraFeed?.stop();
+    _mayaraFeed = null;
+    if (!settings.mayaraEnabled) return;
+    _mayaraFeed = MayaraFeed(
+      host: settings.mayaraHost,
+      simulated: settings.simulatedMode,
+      simOriginProvider: () {
+        final o = gpsOrigin;
+        return o == null ? null : (lat: o.lat, lon: o.lon);
+      },
+    )
+      ..onUpdate = () {
+        if (!_disposed) notifyListeners();
+      }
+      ..start();
+  }
+
+  Future<void> setMayaraEnabled(bool v) async {
+    settings.mayaraEnabled = v;
+    await _saveSettings();
+    _configureMayara();
+    notifyListeners();
+  }
+
+  Future<void> setMayaraHost(String v) async {
+    settings.mayaraHost = MayaraFeed.sanitizeHost(v);
+    await _saveSettings();
+    _configureMayara();
+    notifyListeners();
+  }
+
+  /// Dark-vessel cross-check for the current Mayara tracks:
+  /// ARPA tracks with no matching fresh AIS identity (AryaOS
+  /// lane) are dark candidates — corroboration wording only,
+  /// never an identification. Unchecked unless the AIS source
+  /// is enabled AND its listener socket is actually bound and
+  /// listening, so a radar-only (or deaf) setup never labels
+  /// everything dark.
+  Map<String, ({MayaraIdentityMatch match, String? identityClaim})>
+      get mayaraIdentityMatches {
+    final feed = _mayaraFeed;
+    if (feed == null) return const {};
+    final listener = _cotListener;
+    return classifyMayaraTracks(
+      feed.tracks,
+      [
+        if (listener != null)
+          for (final t in listener.cooperativeTracks)
+            if (t.source == AryaSource.ais)
+              MayaraCooperativePosition(
+                lat: t.lat,
+                lon: t.lon,
+                time: t.time,
+                identityClaim: t.identityClaim ?? t.displayName,
+              ),
+      ],
+      cooperativeSourceEnabled:
+          settings.aryaosEnabled && (listener?.isListening ?? false),
+      now: DateTime.now(),
+    );
+  }
+
+  // ---- ZMeta core setup (v0.30.1, Tunnels & Feeds) ----------------
+  // Small setters for the ZMeta detail screen, mirroring the CoT
+  // setters above. Settings still owns the full ZMeta section; this
+  // screen only surfaces the core fields (host, port, enable toggle)
+  // and the join flow.
+
+  /// ZMeta export toggle. Re-runs the timer setup so the heartbeat
+  /// and path re-checks start/stop with export, and re-evaluates the
+  /// tunnel paths when export turns on.
+  Future<void> setZmetaEnabled(bool v) async {
+    settings.zmetaEnabled = v;
+    await _saveSettings();
+    _configureZmetaTimers();
+    notifyListeners();
+  }
+
+  /// ZMeta gateway host (manual UDP path). Blank keeps the current
+  /// value; the join flow sets this from the hub target instead.
+  Future<void> setZmetaHost(String v) async {
+    final t = v.trim();
+    if (t.isNotEmpty) settings.zmetaHost = t;
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// ZMeta gateway UDP port, clamped to 1–65535.
+  Future<void> setZmetaPort(int v) async {
+    settings.zmetaPort = v.clamp(1, 65535);
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// Apply a completed invite-code join (same branch logic as
+  /// Settings._joinNetwork, shared so the ZMeta detail screen's
+  /// "Join via invite code" button lands exactly the same state).
+  /// Export stays OFF — the operator still toggles it on explicitly.
+  /// Persists, re-runs the timer setup, and re-evaluates the paths.
+  Future<void> applyZmetaJoin({
+    required String platformId,
+    required String linkMode,
+    required String host,
+    required int port,
+    String ingestUrl = '',
+    String ingestFp = '',
+    String zerotierNetworkId = '',
+    String zerotierNodeId = '',
+    String zerotierIp = '',
+    String zerotierIpStatus = '',
+    bool zerotierIpConfirmed = false,
+    String zerotierTarget = '',
+  }) async {
+    settings.zmetaPlatformId = platformId;
+    settings.zmetaJoinedPlatformId = platformId;
+    settings.zmetaTransport = linkMode;
+    if (linkMode == 'zerotier') {
+      // ZeroTier: host/port come from the hub's ZT target. The ingest
+      // URL/fp the redeem returned are KEPT — the Cloudflare
+      // auto-path can use them as a fallback if the tunnel is down.
+      final ztTarget = zmetaParseTarget(zerotierTarget);
+      if (ztTarget != null) {
+        settings.zmetaHost = ztTarget.host;
+        settings.zmetaPort = ztTarget.port;
+      }
+      settings.zerotierNetworkId = zerotierNetworkId;
+      settings.zerotierNodeId = zerotierNodeId;
+      settings.zerotierIp = zerotierIp;
+      settings.zerotierIpStatus = zerotierIpStatus;
+      settings.zerotierIpConfirmed = zerotierIpConfirmed;
+      settings.zmetaTargetZt = zerotierTarget;
+      settings.zmetaIngestUrl = ingestUrl;
+      settings.zmetaIngestFp = ingestFp;
+    } else if (linkMode == 'https') {
+      // HTTPS ingest: the URL + secure-storage token are the link.
+      settings.zmetaIngestUrl = ingestUrl;
+      settings.zmetaIngestFp = ingestFp;
+      // A fresh HTTPS join replaces any earlier ZeroTier join.
+      settings.zerotierNetworkId = '';
+      settings.zerotierNodeId = '';
+      settings.zerotierIp = '';
+      settings.zerotierIpStatus = '';
+      settings.zerotierIpConfirmed = false;
+      settings.zmetaTargetZt = '';
+    } else {
+      if (host.isNotEmpty && port > 0) {
+        settings.zmetaHost = host;
+        settings.zmetaPort = port;
+      }
+      settings.zmetaIngestUrl = '';
+      settings.zmetaIngestFp = '';
+      settings.zerotierNetworkId = '';
+      settings.zerotierNodeId = '';
+      settings.zerotierIp = '';
+      settings.zerotierIpStatus = '';
+      settings.zerotierIpConfirmed = false;
+      settings.zmetaTargetZt = '';
+    }
+    await _saveSettings();
+    _configureZmetaTimers();
+    unawaited(evaluateWireguardPath());
     notifyListeners();
   }
 
@@ -1829,7 +2332,7 @@ class AppState extends ChangeNotifier {
   /// Display-only: nothing here touches detection state.
   void _foldAirframeEvidence() {
     final listener = _cotListener;
-    if (listener != null) {
+    if (listener != null && settings.cotListenEnabled) {
       _foldPlatformObservations(listener.platformObservations);
     }
     _foldSimGround();
@@ -1969,6 +2472,92 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---- Chat harness setters (v0.32.0) ---------------------------
+  // One small setter per detector/alert field, following the CoT /
+  // ZMeta setter pattern (clamp, persist, notify). The Settings
+  // screen saves the whole object via applySettings; the chat
+  // harness (and any future UI) changes one field at a time through
+  // these — never by mutating settings directly, and never through
+  // applySettings, which stops polling and clears events/history.
+  // The tripwire reads the live values on the next poll, so a
+  // threshold change applies going forward; it never rewrites a
+  // detection that already fired.
+
+  /// RF dip threshold, dB (default 6.0, clamped 3..12 like the
+  /// Settings screen's Wi-Fi clamp).
+  Future<void> setDipThreshold(double v) async {
+    settings.dipThreshold = v.clamp(3.0, 12.0);
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// Wi-Fi dip threshold, dB (default 6.0, clamped 3..12 — the
+  /// Settings screen clamp).
+  Future<void> setWifiDipThresholdDb(double v) async {
+    settings.wifiDipThresholdDb = v.clamp(3.0, 12.0);
+    wifi.dipThresholdDb = settings.wifiDipThresholdDb;
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// Confirm polls (default 2, clamped 1..5).
+  Future<void> setConfirmPolls(int v) async {
+    settings.confirmPolls = v.clamp(1, 5);
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// Baseline window, seconds (default 120, clamped 30..600).
+  Future<void> setBaselineWindow(int v) async {
+    settings.baselineWindow = v.clamp(30, 600);
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// Poll interval, seconds (default 0.25, clamped 0.1..60).
+  Future<void> setPollInterval(double v) async {
+    settings.pollInterval = v.clamp(0.1, 60.0);
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// Audible + haptic alerts on/off. Deterministic set-variant of
+  /// [toggleAlerts] so chat ("turn alerts on") never flips blind.
+  /// Deliberately NOT persisted (like toggleAlerts): every launch
+  /// starts armed.
+  void setAlertsEnabled(bool v) {
+    if (alertsEnabled == v) return;
+    alertsEnabled = v;
+    notifyListeners();
+  }
+
+  /// Phone-only tier master switch.
+  Future<void> setPhoneTierEnabled(bool v) async {
+    settings.phoneTierEnabled = v;
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// Device-signature library master switch.
+  Future<void> setDeviceSignaturesEnabled(bool v) async {
+    settings.deviceSignaturesEnabled = v;
+    await _saveSettings();
+    notifyListeners();
+  }
+
+  /// Whether the embedded disturbance classifier loaded. The chat
+  /// harness reads this through its classifier seam; the model is
+  /// absent (null) when the asset is missing.
+  bool get aiModelAvailable => _classifier != null;
+
+  /// Restore a previous GPS origin (chat-harness undo for
+  /// setGpsOriginHere). Persists like the original save.
+  Future<void> restoreGpsOrigin(GpsOrigin? previous) async {
+    gpsOrigin = previous;
+    await _saveGpsOrigin();
+    notifyListeners();
+  }
+
   /// Listen-side multicast group (default 239.2.3.1).
   Future<void> setCotListenMulticastGroup(String v) async {
     final t = v.trim();
@@ -2036,6 +2625,7 @@ class AppState extends ChangeNotifier {
   List<GatedCorroboration> _emitterCoincidences(
       DateTime now, TrackEstimate t) {
     final out = <GatedCorroboration>[];
+    if (!settings.cotListenEnabled) return out;
     final listener = _cotListener;
     final origin = gpsOrigin;
     if (listener == null || origin == null) return out;
@@ -2053,6 +2643,141 @@ class AppState extends ChangeNotifier {
             'not confirmed',
       ));
     }
+    return out;
+  }
+
+  /// AryaOS cooperative-broadcast coincidences (EXPERIMENTAL).
+  /// Same upgrade-only contract as [_emitterCoincidences]: a fresh
+  /// ADS-B/AIS/Remote ID/DroneID broadcast coincident with the
+  /// track adds a freshness-weighted boost; no broadcast, a stale
+  /// broadcast, or a broadcast elsewhere adds exactly nothing.
+  /// A drone serial the direct Remote ID receiver already holds is
+  /// excluded so one broadcast never corroborates twice.
+  List<GatedCorroboration> _cooperativeCoincidences(
+      DateTime now, TrackEstimate t) {
+    final out = <GatedCorroboration>[];
+    final listener = _cotListener;
+    final origin = gpsOrigin;
+    if (origin == null) return out;
+    final geo = GeoProjection(originLat: origin.lat, originLon: origin.lon)
+        .metersToLatLon(t.x, t.y);
+    final directSerials = <String>{};
+    for (final c in remoteId.contacts) {
+      final serial = c.serial?.trim().toUpperCase();
+      if (serial != null && serial.isNotEmpty) {
+        directSerials.add(serial);
+      }
+    }
+    // One cooperative vote total per track, however many receivers
+    // heard the same broadcast: collect candidates from every
+    // cooperative lane, dedupe by identity, keep the freshest.
+    final candidates = <GatedCorroboration>[];
+    final seenIdentities = <String>{};
+    if (listener != null &&
+        (settings.aryaosEnabled || settings.sparrowEnabled)) {
+      // Direct Remote ID is display/classifier only and casts no
+      // merger vote; excluding its serials here is conservative
+      // (lost corroboration, never double-count). Sentinel-blocked
+      // identities are excluded in every lane.
+      final exclude = {
+        for (final serial in directSerials) 'rid:$serial',
+        for (final id in cooperativeFeedStore.blockedIdentities(now))
+          'rid:$id',
+      };
+      for (final h in listener.checkCooperativeCoincidence(
+          [TrackPosition(id: _cotTrackId, lat: geo.lat, lon: geo.lon)],
+          now,
+          excludeDedupeKeys: exclude)) {
+        final id = h.track.identityClaim?.trim().toUpperCase();
+        if (id != null && id.isNotEmpty && !seenIdentities.add(id)) {
+          continue;
+        }
+        candidates.add(GatedCorroboration(
+          sensorId:
+              '${h.track.feed.name}-${h.track.source.name}:${h.track.displayName}',
+          boost: h.boost, // 0.10, upgrade-only
+          gateWeight: h.freshness01,
+          note: cooperativeEvidenceLine(h.track, h.distanceM),
+        ));
+      }
+    }
+    if (settings.airspaceEnabled ||
+        settings.remoteIdSentinelEnabled) {
+      final best = cooperativeFeedStore.bestCoincidence(
+        lat: geo.lat,
+        lon: geo.lon,
+        now: now,
+        radiusM: settings.cotCoincidenceRadiusM,
+        excludeIdentities: {...directSerials, ...seenIdentities},
+        enabledFeeds: {
+          if (settings.airspaceEnabled) CoopFeed.airspace,
+          if (settings.remoteIdSentinelEnabled)
+            CoopFeed.remoteIdSentinel,
+        },
+      );
+      if (best != null) {
+        candidates.add(GatedCorroboration(
+          sensorId:
+              '${best.obs.feed.wire}:${best.obs.shownName}',
+          boost: CooperativeFeedStore.boost,
+          gateWeight: best.freshness01,
+          note: '${best.obs.feed.label} Remote ID '
+              '${best.obs.shownName} (broadcast claim) coincident '
+              'with track (${best.distanceM.toStringAsFixed(0)}m) '
+              '— consistent with, not confirmed',
+        ));
+      }
+    }
+    if (settings.adosEnabled && _adosFeed != null) {
+      final best = _adosFeed!.bestCoincidence(
+        lat: geo.lat,
+        lon: geo.lon,
+        now: now,
+        radiusM: settings.cotCoincidenceRadiusM,
+      );
+      if (best != null) {
+        candidates.add(GatedCorroboration(
+          sensorId: 'ados-vision:${best.det.label}',
+          boost: CooperativeFeedStore.boost,
+          gateWeight: best.freshness01,
+          note: 'ADOS vision ${best.det.label} detection '
+              'coincident with track '
+              '(${best.distanceM.toStringAsFixed(0)}m) — '
+              'consistent with, not confirmed',
+        ));
+      }
+    }
+    if (settings.mayaraEnabled && _mayaraFeed != null) {
+      // ARPA centroids are coarse (marine radar, vessel-scale):
+      // 300 m floor on the coincidence radius, or a real return
+      // would almost never coincide with a 50 m drone radius.
+      final radius = settings.cotCoincidenceRadiusM < 300
+          ? 300.0
+          : settings.cotCoincidenceRadiusM;
+      final best = _mayaraFeed!.bestCoincidence(
+        lat: geo.lat,
+        lon: geo.lon,
+        now: now,
+        radiusM: radius,
+      );
+      if (best != null) {
+        final identity = mayaraIdentityMatches[best.track.key];
+        candidates.add(GatedCorroboration(
+          sensorId: 'mayara-arpa:${best.track.key}',
+          boost: MayaraFeed.boost,
+          gateWeight: best.freshness01,
+          note: mayaraEvidenceLine(
+            best.track,
+            best.distanceM,
+            match: identity?.match ?? MayaraIdentityMatch.unchecked,
+            identityClaim: identity?.identityClaim,
+          ),
+        ));
+      }
+    }
+    if (candidates.isEmpty) return out;
+    candidates.sort((a, b) => b.gateWeight.compareTo(a.gateWeight));
+    out.add(candidates.first);
     return out;
   }
 
@@ -2101,6 +2826,60 @@ class AppState extends ChangeNotifier {
         segs.add('listening ($m emitter${m == 1 ? '' : 's'} tracked'
             '${warn == null ? '' : ' · $warn'})');
       }
+    }
+    if (settings.aryaosEnabled) {
+      final listener = _cotListener;
+      final err = listener?.lastError;
+      if (err != null) {
+        segs.add('AryaOS listening FAILED: $err');
+      } else if (listener == null || !listener.isListening) {
+        segs.add('AryaOS cooperative tracks (socket not started)');
+      } else {
+        final m = listener
+            .cooperativeCountFor(CooperativeFeed.aryaos);
+        segs.add('AryaOS cooperative tracks ($m tracked, '
+            'corroboration only)');
+      }
+    }
+    if (settings.sparrowEnabled) {
+      final listener = _cotListener;
+      final err = listener?.lastError;
+      if (err != null) {
+        segs.add('Sparrow listening FAILED: $err');
+      } else if (listener == null || !listener.isListening) {
+        segs.add('Sparrow DroneID (socket not started)');
+      } else {
+        final m = listener
+            .cooperativeCountFor(CooperativeFeed.sparrow);
+        segs.add('Sparrow DroneID ($m tracked, corroboration only)');
+      }
+    }
+    if (settings.airspaceEnabled) {
+      final m = cooperativeFeedStore.countFor(
+          CoopFeed.airspace, DateTime.now());
+      segs.add('AIRSPACE ($m tracked, corroboration only)');
+    }
+    if (settings.remoteIdSentinelEnabled) {
+      final m = cooperativeFeedStore.countFor(
+          CoopFeed.remoteIdSentinel, DateTime.now());
+      final flagged =
+          cooperativeFeedStore.grader.flaggedIdentities.length;
+      segs.add('Remote ID sentinel ($m tracked'
+          '${flagged > 0 ? ', $flagged flagged advisory' : ''}, '
+          'corroboration only)');
+    }
+    if (settings.adosEnabled) {
+      segs.add(_adosFeed?.statusLine ?? 'ADOS starting');
+    }
+    if (settings.mayaraEnabled) {
+      var seg = _mayaraFeed?.statusLine ?? 'Mayara starting';
+      final dark = mayaraIdentityMatches.values
+          .where((m) => m.match == MayaraIdentityMatch.darkCandidate)
+          .length;
+      if (dark > 0) {
+        seg += ' · $dark dark candidate(s) (no AIS identity heard)';
+      }
+      segs.add(seg);
     }
     if (segs.isEmpty) return null;
     return segs.join(' · ');
@@ -2198,6 +2977,20 @@ class AppState extends ChangeNotifier {
   final Map<int, List<LinkSample>> _latestByPoller = {};
 
   bool polling = false;
+
+  /// True only after the operator explicitly presses STOP. Fetch
+  /// traffic auto-starts polling (plug-in = Fetch appears, no START
+  /// press — Jeremy, Dec 16), but it must never fight an explicit
+  /// STOP: traffic keeps arriving after Stop, and restarting under
+  /// the operator would make STOP useless. Cleared by [start].
+  bool _operatorStopped = false;
+
+  /// Persisted settings have landed. Fetch-traffic auto-start waits
+  /// for this (and [_radiosLoaded]): the simulatedMode default is
+  /// LIVE, so traffic beating the async settings load would start
+  /// live drivers under a persisted SIMULATED choice. Traffic
+  /// repeats ~2 Hz, so waiting self-heals on the next datagram.
+  bool _settingsLoaded = false;
   String? error;
   String connectionLabel = 'Idle — press Start';
 
@@ -2514,6 +3307,33 @@ class AppState extends ChangeNotifier {
   /// True when a Fetch driver is polling.
   bool get hasFetchDriver => fetchDriver != null;
 
+  /// The SENSOR BUS driver, when one is added and polling. The LR20
+  /// Fetch corroboration path runs through this driver, not through
+  /// FetchDriver: it parses the same BINARY datagrams into
+  /// SensorObservations that app_state's merger consults.
+  GenericSensorDriver? get sensorBusDriver {
+    for (final p in _pollers) {
+      final d = p.driver;
+      if (d is GenericSensorDriver) return d;
+    }
+    return null;
+  }
+
+  /// True when a SENSOR BUS driver is polling.
+  bool get hasSensorBusDriver => sensorBusDriver != null;
+
+  /// True when SENSOR BUS is configured AND enabled (whether or not
+  /// polling is currently running). The Fetch view uses this to tell
+  /// the operator the bus is missing before polling starts.
+  bool get hasSensorBusConfig => radioConfigs
+      .any((c) => c.driverId == 'sensor' && c.enabled);
+
+  /// True when SENSOR BUS is configured at all, even disabled — the
+  /// Fetch view's SENSOR BUS row uses this to distinguish
+  /// "disabled" from "missing" (review fix).
+  bool get hasSensorBusConfigured =>
+      radioConfigs.any((c) => c.driverId == 'sensor');
+
   // ---- Fetch voice alerts (EXPERIMENTAL) ----
   // Spoken Fetch trip alerts through the EUD audio output into the
   // operator's hearing protection. Default OFF (fail-safe: nothing
@@ -2768,15 +3588,15 @@ class AppState extends ChangeNotifier {
   /// notification permission in-app first (Android 13+
   /// POST_NOTIFICATIONS via permission_handler); when it is denied
   /// — or the platform posts no notifications at all (anything but
-  /// Android in this build) — the feature stays OFF and this
-  /// returns false. Turning off never touches permissions. Returns
-  /// true when the requested state took effect.
+  /// Android in this build) — the requested state does NOT take
+  /// effect and the previous value stands untouched (the
+  /// permission is checked BEFORE mutating, so a denial never
+  /// flips the stored value). Returns true when the requested
+  /// state took effect. Turning off never touches permissions.
   Future<bool> setFetchNotificationsEnabled(bool v) async {
     if (v) {
       final granted = await tripwireNotifier.ensurePermission();
       if (!granted) {
-        fetchNotificationsEnabled = false;
-        notifyListeners();
         return false;
       }
     }
@@ -2845,8 +3665,13 @@ class AppState extends ChangeNotifier {
   final List<String> _announcedFetchEvents = [];
 
   static String _fetchEventKey(FetchEvent e) =>
-      '${e.receivedAt.toIso8601String()}|'
-      '${[for (final s in e.trippedSensors) s.name].join(',')}';
+      '${e.ballId}|${e.receivedAt.toIso8601String()}|'
+      '${[for (final s in e.trippedSensors) s.name].join(',')}|'
+      // A follow-up report at the same instant carrying MORE
+      // distinct transmitters is a new scene (count rose), not a
+      // duplicate — it must reach the voice estimate.
+      '${e.bleTransmitters.length}/${e.wifiTransmitters.length}/'
+      '${e.bleNewCount}/${e.wifiNewCount}/${e.bleNearby}/${e.wifiBeacons}';
 
   /// Test hook: drive the announce path directly (the real entry
   /// point is [_tickPoller], which needs a live poll loop).
@@ -2876,6 +3701,11 @@ class AppState extends ChangeNotifier {
       final op = _operatorPose.currentPosition(now: now);
       for (final e in driver.events) {
         if (!e.anyTrip) continue;
+        // Trust gate (review fix): LR20 LoRa reports are
+        // unauthenticated by construction (e.untrusted) — a spoofed
+        // packet must never speak or push. Bench-serial events are
+        // trusted (untrusted false) and keep alerting.
+        if (e.untrusted) continue;
         // Only fresh trips alert: an event that arrived while alerts
         // were off must not bark minutes later when one is switched on.
         if (now.difference(e.receivedAt) > const Duration(seconds: 30)) {
@@ -2890,6 +3720,10 @@ class AppState extends ChangeNotifier {
           operatorPosition: op,
           heading: _operatorPose.heading,
           throwPoint: throwPoint,
+          // Full stored history: the people-count estimate fuses
+          // distinct transmitters across the window and reads its
+          // count-delta baseline from before the trip.
+          history: driver.events,
         );
         if (phrase != null) {
           if (voiceOn) voiceAlertService.enqueue(phrase);
@@ -3077,6 +3911,55 @@ class AppState extends ChangeNotifier {
   // tripwire stays the detection authority; these are corroboration.
   final List<SensorObservation> sensorObservations = [];
 
+  // ---- VOXL / Modal AI perception feed (voxl_integration_spec.md) ----
+  // One entry per announced VOXL node, plus the bounded
+  // latest-detections list the Drone tab panel reads. Live data
+  // only — a node appears here when its bridge announces or sends
+  // data, never from config or placeholder.
+  final Map<String, VoxlNodeState> voxlNodes = {};
+
+  /// Latest DETECT observations across VOXL nodes, newest first,
+  /// bounded to the last [maxVoxlDetections].
+  final List<SensorObservation> latestVoxlDetections = [];
+  static const int maxVoxlDetections = 20;
+
+  /// Max distinct VOXL nodes tracked in [voxlNodes] (same bound as
+  /// GenericSensorDriver.maxSensors): a distinct-id announce storm
+  /// must not grow memory without bound. Oldest-seen evicted first.
+  static const int maxVoxlNodes = 200;
+
+  /// Evict oldest-seen VOXL nodes past [maxVoxlNodes] (by
+  /// lastSeenAt; never-seen first — defensive, nodes are only
+  /// created with data).
+  void _pruneVoxlNodes() {
+    if (voxlNodes.length <= maxVoxlNodes) return;
+    final sorted = voxlNodes.entries.toList()
+      ..sort((a, b) {
+        final ta = a.value.lastSeenAt;
+        final tb = b.value.lastSeenAt;
+        if (ta == null && tb == null) return 0;
+        if (ta == null) return -1;
+        if (tb == null) return 1;
+        return ta.compareTo(tb);
+      });
+    for (final e in sorted.take(voxlNodes.length - maxVoxlNodes)) {
+      voxlNodes.remove(e.key);
+    }
+  }
+
+  /// Aggregate VOXL status for the Sensors grid card: Connected
+  /// when any node is fresh, Standby when nodes exist but all are
+  /// stale, Off when no node has ever announced.
+  VoxlNodeStatus voxlStatusAt(DateTime now) {
+    if (voxlNodes.isEmpty) return VoxlNodeStatus.off;
+    for (final n in voxlNodes.values) {
+      if (n.statusAt(now) == VoxlNodeStatus.connected) {
+        return VoxlNodeStatus.connected;
+      }
+    }
+    return VoxlNodeStatus.standby;
+  }
+
   /// Friendly-airframe classification (Skydio P1): folds CoT
   /// platform observations, Remote ID contacts and mesh-node
   /// evidence into capability-class records. Display and
@@ -3214,69 +4097,131 @@ class AppState extends ChangeNotifier {
   /// Shared bounded (50 MB LRU) tile cache for the offline-maps
   /// pattern. Cache-first; missing tiles degrade to the honestly
   /// labeled blank grid, never an invented map.
-  final TileCache tileCache = TileCache();
-
-  /// Offline tile packs (v0.28.0, EXPERIMENTAL): state packs (Tier 1)
-  /// + area packs (Tier 2) as MBTiles files. Separate from the
-  /// 50 MB [tileCache] — a pack is never evicted. Owned here so the
-  /// Tracking screen and the packs screen share one store.
-  final TilePackStore tilePacks = TilePackStore();
-
-  /// Web live-tile loader (v0.29.3, EXPERIMENTAL): fetches USGS
-  /// tiles over the network for the map when the app runs in a
-  /// browser, where packs are unavailable by design. Owned here so
-  /// the Tracking screen and the Picture compact map share one
-  /// loader (and one memory cache). On native it is never used —
-  /// the layer takes the pack path whenever the store is supported.
-  /// The source follows the selected tile source when it is a USGS
-  /// source, otherwise USGS Topo (see [syncWebTileSource]).
-  final WebTileLoader webTiles = WebTileLoader();
-
-  /// True 1:1 tile scale preference, shared by both maps (v0.29.5).
-  /// When on, the compact Picture map and the full Field Map render
-  /// at the tile-native scale — one tile pixel = one screen pixel,
-  /// tiles crisp — instead of the fit zoom, where a z16 tile renders
-  /// ~23x stretched. Default ON: v0.29.4 shipped 1:1 as an opt-in
-  /// toggle held in each screen's local state, so both maps loaded
-  /// pixelated and the choice died on every tab switch. The
-  /// preference lives here now, so it survives bottom-nav tab
-  /// switches and full-map round trips. In-memory only — a fresh
-  /// launch starts at 1:1 again.
+  /// True 1:1 tile scale preference, shared by both maps.
   bool _tileOneToOne = true;
-
-  /// Whether the maps render at the true 1:1 tile scale.
   bool get tileOneToOne => _tileOneToOne;
-
   void setTileOneToOne(bool value) {
     if (_tileOneToOne == value) return;
     _tileOneToOne = value;
     notifyListeners();
   }
 
-  /// Keeps the web loader on the selected tile source (USGS only —
-  /// any other selection falls back to USGS Topo). Called after
-  /// persisted settings load and after every settings save; a
-  /// no-op when the resolved source is unchanged.
-  void syncWebTileSource() {
-    webTiles.setSource(webTileSourceFor(settings.tileSourceId));
+  // ---- ArcGIS location services (key-gated, secure storage) ----
+  // Elevation / unstored geocoding / routing, wired Dec 15 2026
+  // into Settings + chat commands. No key = no Esri request.
+  // Geocode results are display-only: returned as text, never
+  // persisted (temporary-privilege terms).
+
+  /// Test seam: fake ArcGIS client (MockClient). Production null.
+  ArcGisServices? arcGisServicesOverride;
+
+  bool get arcGisEnabled => settings.arcgisApiKey.trim().isNotEmpty;
+
+  ArcGisServices? _arcGisCache;
+  String _arcGisCacheKey = '';
+  ArcGisServices get _arcGis {
+    if (arcGisServicesOverride != null) return arcGisServicesOverride!;
+    final key = settings.arcgisApiKey.trim();
+    if (_arcGisCache == null || _arcGisCacheKey != key) {
+      _arcGisCache = ArcGisServices(apiKey: key);
+      _arcGisCacheKey = key;
+    }
+    return _arcGisCache!;
   }
 
-  /// All built-in keyless tile sources (OSM + USGS only).
-  List<TileSource> get tileSources => defaultTileSources;
+  static const _arcGisOff =
+      'ArcGIS is off — no API key saved. Add one in Settings '
+      '(secure storage) to use elevation, geocoding, and '
+      'routing. No request was sent.';
 
-  /// Selected tile source for the current [AppSettings.tileSourceId];
-  /// unknown ids fall back to OpenStreetMap Standard.
-  TileSource get selectedTileSource =>
-      selectTileSource(settings.tileSourceId);
+  /// Defended point as WGS84, or null without a GPS origin.
+  ({double lat, double lon})? get defendedLatLon {
+    final o = gpsOrigin;
+    if (o == null) return null;
+    return GeoProjection(originLat: o.lat, originLon: o.lon)
+        .metersToLatLon(defended.x, defended.y);
+  }
 
-  /// The tile source actually in use: on web the loader resolves a
-  /// non-USGS selection to USGS Topo (see [syncWebTileSource]), so
-  /// the Settings dropdown must show this, not [selectedTileSource]
-  /// — a stored OSM selection renders as Topo on web, and the
-  /// dropdown showing OSM disagreed with the live map (v0.29.4).
-  /// Native: identical to [selectedTileSource].
-  TileSource get effectiveTileSource =>
-      kIsWeb ? webTileSourceFor(settings.tileSourceId) : selectedTileSource;
+  static String _fmtLatLon(double lat, double lon) =>
+      '${lat.toStringAsFixed(5)}, ${lon.toStringAsFixed(5)}';
+
+  /// Elevation at the defended point (GPS origin required).
+  Future<String> arcGisElevationHere() async {
+    if (!arcGisEnabled && arcGisServicesOverride == null) {
+      return _arcGisOff;
+    }
+    final at = defendedLatLon;
+    if (at == null) {
+      return 'No GPS origin set yet — set the origin first, '
+          'then I can read elevation at the defended point.';
+    }
+    final r = await _arcGis.elevationAtDetailed(at.lat, at.lon);
+    if (!r.ok) return r.operatorMessage;
+    final m = r.value!;
+    return 'Elevation at the defended point '
+        '(${_fmtLatLon(at.lat, at.lon)}): ${m.toStringAsFixed(1)} m '
+        '(${(m * 3.28084).toStringAsFixed(0)} ft) above mean sea '
+        'level. Powered by Esri.';
+  }
+
+  /// Unstored geocode, display-only.
+  Future<String> arcGisGeocode(String place) async {
+    final r = await _arcGis.geocodeDetailed(place);
+    if (!r.ok) return r.operatorMessage;
+    final v = r.value!;
+    return '${v.label}: ${_fmtLatLon(v.lat, v.lon)} '
+        '(ArcGIS, display only — not stored).';
+  }
+
+  /// Road route from the defended point to a named place
+  /// (geocoded unstored, then routed; nothing persisted).
+  Future<String> arcGisRouteTo(String place) async {
+    if (!arcGisEnabled && arcGisServicesOverride == null) {
+      return _arcGisOff;
+    }
+    final from = defendedLatLon;
+    if (from == null) {
+      return 'No GPS origin set yet — set the origin first, '
+          'then I can route from the defended point.';
+    }
+    final g = await _arcGis.geocodeDetailed(place);
+    if (!g.ok) return g.operatorMessage;
+    final dest = g.value!;
+    final r = await _arcGis.routeDetailed(
+        from.lat, from.lon, dest.lat, dest.lon);
+    if (!r.ok) return r.operatorMessage;
+    final v = r.value!;
+    final mins = v.minutes.round();
+    final time = mins >= 60
+        ? '${mins ~/ 60} h ${mins % 60} min'
+        : '$mins min';
+    return 'Route to ${dest.label}: ${v.km.toStringAsFixed(1)} km '
+        '(${(v.km * 0.621371).toStringAsFixed(1)} mi), about $time '
+        'by road. Powered by Esri.';
+  }
+
+
+  /// Worldwide place search for the offline-pack picker
+  /// (countries / subdivisions / cities). Explicit operator
+  /// search only; unstored geocode, display-only candidates.
+  Future<ArcGisResult<List<ArcGisPlace>>> arcGisSearchPlaces(
+      String query) async {
+    if (!arcGisEnabled && arcGisServicesOverride == null) {
+      return const ArcGisResult(ArcGisStatus.noKey);
+    }
+    return _arcGis.searchPlacesDetailed(query);
+  }
+
+  /// Online ArcGIS road-route summary between two points.
+  /// Offline straight-line planning lives in offline_route.dart
+  /// and needs no key or network.
+  Future<ArcGisResult<({double km, double minutes})>> arcGisRoadRoute(
+      double fromLat, double fromLon, double toLat, double toLon) async {
+    if (!arcGisEnabled && arcGisServicesOverride == null) {
+      return const ArcGisResult(ArcGisStatus.noKey);
+    }
+    return _arcGis.routeDetailed(fromLat, fromLon, toLat, toLon);
+  }
 
   /// Current Hunt session, if one is running. Created by
   /// [startHuntSession], ended by [endHuntSession]. The session
@@ -3339,19 +4284,110 @@ class AppState extends ChangeNotifier {
   void _collectSensorObservations(_DriverPoller p) {
     final d = p.driver;
     if (d is! GenericSensorDriver) return;
+    _collectFromSensorDriver(d);
+  }
+
+  /// Test seam: run the sensor-driver collection path directly
+  /// (driver → [voxlNodes] / [sensorObservations] /
+  /// [latestVoxlDetections]) without a poller timer.
+  @visibleForTesting
+  void collectSensorObservationsForTest(GenericSensorDriver d) =>
+      _collectFromSensorDriver(d);
+
+  /// Test seam: run the track-confidence merger directly (see
+  /// [_mergeTrackConfidence]) without a live tracker tick.
+  @visibleForTesting
+  MergedConfidence mergeTrackConfidenceForTest(
+          DateTime now, TrackEstimate t) =>
+      _mergeTrackConfidence(now, t);
+
+  /// Test seam: mark the attached sensor-bus poller as polled at
+  /// [now] (mirrors what a real poll tick records in
+  /// DriverStatus.lastPoll) so the merger's source-health gate
+  /// passes in tests without a polling timer.
+  @visibleForTesting
+  void markSensorPollForTest(DateTime now) {
+    for (final p in _pollers) {
+      if (p.driver.driverId == 'sensor') p.status.lastPoll = now;
+    }
+  }
+
+  void _collectFromSensorDriver(GenericSensorDriver d) {
+    // VOXL node state rides the same poller channel (no second
+    // channel): announce/pose/status snapshots every tick, DETECTs
+    // via the observation store below.
+    _collectVoxlState(d);
     final fresh = d.observationsSince(_lastSensorPull);
     if (fresh.isEmpty) return;
     _lastSensorPull = DateTime.now();
     sensorObservations.addAll(fresh);
+    // Experimental: camera motion events are B18 confirm-tier
+    // context for the bench recording (events only — no boxes
+    // exist in the app).
+    if (benchRecorder.isRecording) {
+      for (final o in fresh) {
+        if (o.type == SensorObsType.motion) {
+          benchRecorder.recordCamera(o);
+        }
+      }
+    }
     if (sensorObservations.length > 500) {
       sensorObservations.removeRange(0, sensorObservations.length - 500);
     }
+    for (final o in fresh) {
+      if (o.type != SensorObsType.detect) continue;
+      final node = voxlNodes.putIfAbsent(
+          o.sensorId, () => VoxlNodeState(sensorId: o.sensorId));
+      node.lastDetectAt = o.timestamp;
+      node.detectionCount++;
+      latestVoxlDetections.insert(0, o);
+    }
+    if (latestVoxlDetections.length > maxVoxlDetections) {
+      latestVoxlDetections.removeRange(
+          maxVoxlDetections, latestVoxlDetections.length);
+    }
+    // DETECTs register nodes too — bound the map here as well.
+    _pruneVoxlNodes();
     unawaited(_emitZmetaSensorObs(fresh));
     // v0.28.0 Fleet: a sensing node shares its sensor-bus
     // observations with joined peers (encrypted, per-pair session
     // keys). shareObservation is a no-op when unjoined, when this
     // EUD has no live Silvus radio, or when no peer session exists.
     unawaited(fleetService.shareObservations(fresh));
+  }
+
+  /// Merge the driver's VOXL announce/pose/status snapshots into
+  /// [voxlNodes]. Newest wins per node; nodes are never removed
+  /// here for going quiet — a node that stops announcing reads
+  /// Standby, and Off means never announced. The map itself is
+  /// bounded ([maxVoxlNodes], oldest-seen evicted) so a
+  /// distinct-id announce storm cannot grow memory without bound.
+  void _collectVoxlState(GenericSensorDriver d) {
+    for (final a in d.latestVoxlAnnounces().values) {
+      final node = voxlNodes.putIfAbsent(
+          a.sensorId, () => VoxlNodeState(sensorId: a.sensorId));
+      final prev = node.lastAnnounce;
+      if (prev == null || !a.timestamp.isBefore(prev.timestamp)) {
+        node.lastAnnounce = a;
+      }
+    }
+    for (final p in d.latestVoxlPose().values) {
+      final node = voxlNodes.putIfAbsent(
+          p.sensorId, () => VoxlNodeState(sensorId: p.sensorId));
+      final prev = node.latestPose;
+      if (prev == null || !p.timestamp.isBefore(prev.timestamp)) {
+        node.latestPose = p;
+      }
+    }
+    for (final s in d.latestVoxlStatus().values) {
+      final node = voxlNodes.putIfAbsent(
+          s.sensorId, () => VoxlNodeState(sensorId: s.sensorId));
+      final prev = node.latestStatus;
+      if (prev == null || !s.timestamp.isBefore(prev.timestamp)) {
+        node.latestStatus = s;
+      }
+    }
+    _pruneVoxlNodes();
   }
 
   /// Emits acoustic/EO sensor observations to the ZMeta gateway.
@@ -3368,6 +4404,12 @@ class AppState extends ChangeNotifier {
           ? 'outride-mesh-1'
           : settings.zmetaPlatformId.trim();
       for (final o in obs) {
+        // Trust gate (review fix): an untrusted observation is never
+        // exported to ZMeta — a spoofed LoRa report must not leave
+        // the device dressed as sensor evidence. Trusted MOTION
+        // still exports; RANGE/BINARY/ENERGY/DETECT stay local via
+        // toZMetaPayload returning null.
+        if (o.untrusted) continue;
         final evt = zmetaSensorObservation(platformId: platform, obs: o);
         if (evt == null) continue; // no honest modality — stays local
         await send(evt);
@@ -3447,19 +4489,62 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  /// Deterministic-engine single-field apply: mutate + persist
+  /// + reconfigure feeds WITHOUT wiping session/history/events
+  /// (applySettings is the Settings-screen save and clears).
+  void applySettingField(String camelKey, Object value) {
+    if (camelKey == 'radioIp') {
+      settings.radioIp = value as String;
+    } else if (camelKey == 'subnet') {
+      settings.subnet = value as String;
+    } else if (camelKey == 'sdrStationLat') {
+      settings.sdrStationLat = (value as num).toDouble();
+    } else if (camelKey == 'sdrStationLon') {
+      settings.sdrStationLon = (value as num).toDouble();
+    } else if (camelKey == 'sdrEnbLat') {
+      settings.sdrEnbLat = (value as num).toDouble();
+    } else if (camelKey == 'sdrEnbLon') {
+      settings.sdrEnbLon = (value as num).toDouble();
+    } else if (camelKey == 'sdrEnbCenterMhz') {
+      settings.sdrEnbCenterMhz = (value as num).toDouble();
+    } else {
+      settings.applyJson({camelKey: value});
+    }
+    settings.mayaraHost = MayaraFeed.sanitizeHost(settings.mayaraHost);
+    unawaited(_saveSettings());
+    NodeUdpHub.setAllowedSourcesFromText(settings.trustedSources);
+    _configureZmetaTimers();
+    unawaited(_configureCot());
+    unawaited(_configureCooperativeFeeds());
+    unawaited(_configureAdos());
+    _configureMayara();
+    applySdrStationFromSettings();
+    notifyListeners();
+  }
+
   void applySettings(AppSettings s) {
     final wasPolling = polling;
     final wasWifi = wifiVisionEnabled;
     stop();
-    // v0.29.7: the web sim always runs simulated — a save from any UI
-    // path (including the Settings screen) must never unlock it. Force
-    // the incoming value before assignment so the persisted save
-    // agrees too.
-    if (_isWeb) s.simulatedMode = true;
+    // v0.29.7: the PUBLIC web sim always runs simulated — a save from
+    // any UI path (including the Settings screen) must never unlock it.
+    // Force the incoming value before assignment so the persisted save
+    // agrees too. The experimental web build is exempt (live-feed
+    // client; simulated is an explicit toggle there).
+    if (_isWeb && !kIsExperimentalBuild) s.simulatedMode = true;
+    // The Settings screen saves the raw field text through
+    // here: sanitize on this real save path too, so a pasted
+    // Mayara URL never persists as the address.
+    s.mayaraHost = MayaraFeed.sanitizeHost(s.mayaraHost);
+    // ArcGIS key: blank field = keep stored key; typed = replace.
+    if (s.arcgisApiKey.trim().isEmpty) {
+      s.arcgisApiKey = settings.arcgisApiKey;
+    } else {
+      unawaited(ArcGisKeyStore.save(s.arcgisApiKey));
+    }
     settings = s;
     // v0.29.3: a settings save can change the tile source — keep
     // the web loader on the selected USGS source.
-    syncWebTileSource();
     unawaited(_saveSettings());
     NodeUdpHub.setAllowedSourcesFromText(s.trustedSources);
     // A settings save is also how a completed (re-)join lands: drop
@@ -3469,6 +4554,9 @@ class AppState extends ChangeNotifier {
     _applySkydioSettings();
     _configureZmetaTimers();
     unawaited(_configureCot());
+    unawaited(_configureCooperativeFeeds());
+    unawaited(_configureAdos());
+    _configureMayara();
     // Via _newTripwire() so the ARTI layer is re-attached (a bare
     // Tripwire() silently lost it until the next full start).
     _tripwire = _newTripwire();
@@ -3492,11 +4580,15 @@ class AppState extends ChangeNotifier {
     // so warnings in Settings stay current after the operator edits
     // device_signatures.json (or toggles the library on).
     unawaited(loadUserSignatures());
+    // A settings save can flip the auto-connect switch (or live/sim)
+    // while idle: apply it now, not only on the next Start (B1).
+    _applyWatcherSwitch();
     notifyListeners();
     if (wasPolling) start();
   }
 
   void start() {
+    _operatorStopped = false;
     stop();
     if (!settings.simulatedMode && !_radiosLoaded) {
       _startPending = true;
@@ -3525,6 +4617,7 @@ class AppState extends ChangeNotifier {
     _lastAlertAt.clear();
     polling = true;
     error = null;
+    unawaited(_maybeStartFeedServer());
     if (settings.simulatedMode) {
       _simDriver = SimulatedDriver(pollInterval: settings.pollInterval);
       _addPoller(
@@ -3591,7 +4684,12 @@ class AppState extends ChangeNotifier {
   /// orphan multicast socket.
   void _retryCotListener() {
     final l = _cotListener;
-    if (!settings.cotListenEnabled || l == null) return;
+    if ((!settings.cotListenEnabled &&
+            !settings.aryaosEnabled &&
+            !settings.sparrowEnabled) ||
+        l == null) {
+      return;
+    }
     if (l.isListening || l.lastError == null) return;
     final now = DateTime.now();
     final last = _cotListenRetryAt;
@@ -3613,6 +4711,10 @@ class AppState extends ChangeNotifier {
         level != prev) {
       unawaited(_alert(AlertKind.fault));
     }
+    // Home list stays live while polling: poller last-poll/error
+    // freshness drives each config row's status (syncConfigs only
+    // notifies when a row actually changes).
+    _syncHomeConfigs();
     notifyListeners();
   }
 
@@ -3676,9 +4778,163 @@ class AppState extends ChangeNotifier {
     return summary;
   }
 
+  /// EXPERIMENTAL — bench recording (bench_record.dart). Records
+  /// real field sessions the benches can run on: dip_db from a
+  /// vacant-baseline window + operator-declared scripted truth, in
+  /// the BenchSession format the B1 harness reads. Never touches
+  /// live detection, alerting, tripwire, or fleet paths — it only
+  /// observes the sample stream the live pipeline already sees.
+  final BenchRecorder benchRecorder = BenchRecorder();
+
+  /// EXPERIMENTAL — the feed server this node serves the live web
+  /// build from (feed_server.dart), and the feed client this build
+  /// uses when it is itself a web client (feed_client.dart). The
+  /// mesh is untouched: the server lives ON one mesh node; the web
+  /// app connects to it as a client and never joins the mesh.
+  final FeedServer feedServer = FeedServer();
+  final FeedClient feedClient = FeedClient();
+
+  /// Last feed-server start result (address label or `ERROR: ...`).
+  String feedServerStatus = 'off';
+
+  /// CSI/sweep rows already fed to the bench recorder this session
+  /// (dedupe keys — the live-CSI and sweep accessors return the
+  /// current window, not just fresh rows).
+  final Set<String> _seenCsi = {};
+  final Set<String> _seenSweep = {};
+
+  /// Start a bench recording. Returns the session file path, or an
+  /// `ERROR: ...` string on failure (never throws).
+  Future<String> startBenchRecording(BenchRecordConfig config) async {
+    final dir = await getApplicationDocumentsDirectory();
+    final path =
+        await benchRecorder.start(config, effectiveNodes, dir);
+    if (path.isEmpty) {
+      return 'ERROR: ${benchRecorder.lastError ?? 'start failed'}';
+    }
+    feedServer.recording = true;
+    notifyListeners();
+    return path;
+  }
+
+  /// Stop the bench recording and write the session file + sidecars.
+  Future<String> stopBenchRecording() async {
+    final summary = await benchRecorder.stop();
+    feedServer.recording = false;
+    notifyListeners();
+    return summary;
+  }
+
+  /// Feed record_start handler (web client → this node): build the
+  /// record config from the command JSON and start recording.
+  /// Returns the session path or an `ERROR: ...` string.
+  Future<String> _feedRecordStart(Map<String, dynamic> j) async {
+    final templateName = '${j['template'] ?? 'movingCrossings'}';
+    final template = BenchSessionTemplate.values.firstWhere(
+      (t) => t.name == templateName,
+      orElse: () => BenchSessionTemplate.movingCrossings,
+    );
+    (double, double)? point(Object? v) {
+      if (v is! List || v.length < 2) return null;
+      final x = (v[0] as num?)?.toDouble();
+      final y = (v[1] as num?)?.toDouble();
+      if (x == null || y == null) return null;
+      return (x, y);
+    }
+
+    final config = BenchRecordConfig(
+      template: template,
+      label: '${j['label'] ?? ''}',
+      notes: '${j['notes'] ?? ''}',
+      waypointA: point(j['waypoint_a']),
+      waypointB: point(j['waypoint_b']),
+      baselineSeconds: (j['baseline_s'] as num?)?.toInt() ?? 10,
+      illuminatorBand: '${j['illuminator_band'] ?? ''}',
+    );
+    return startBenchRecording(config);
+  }
+
+  /// Feed record_stop handler (web client → this node).
+  Future<String> _feedRecordStop() => stopBenchRecording();
+
+  /// Start the feed server when polling starts (experimental native
+  /// builds only; the web build is a client, never a server).
+  Future<void> _maybeStartFeedServer() async {
+    if (!kIsExperimentalBuild || kIsWeb) return;
+    feedServer.recording = benchRecorder.isRecording;
+    feedServerStatus = await feedServer.start(
+      onRecordStart: _feedRecordStart,
+      onRecordStop: _feedRecordStop,
+    );
+  }
+
+  /// One live snapshot for the feed clients (what this node already
+  /// observes — link states, recent trip context, node count).
+  Map<String, dynamic> feedSnapshot() {
+    final links = <Map<String, dynamic>>[];
+    for (final samples in _latestByPoller.values) {
+      for (final s in samples) {
+        links.add({
+          'link_key': s.linkKey,
+          'from': s.fromNode,
+          'to': s.toNode,
+          'snr_db': s.snr,
+          'dip_db': s.dip,
+        });
+      }
+    }
+    return {
+      'type': 'snapshot',
+      't': DateTime.now().toIso8601String(),
+      'app_version': kExperimentalVersion,
+      'mode': settings.simulatedMode ? 'simulated' : 'live',
+      'links': links,
+      'events': [
+        for (final e in events.take(5))
+          {
+            't': e.timestamp.toIso8601String(),
+            'link_key': e.linkKey,
+            'size_estimate': e.sizeEstimate,
+          },
+      ],
+      'nodes': effectiveNodes.length,
+      'polling': polling,
+      'recording': benchRecorder.isRecording,
+    };
+  }
+
+  /// Feed the bench recorder + feed clients from one poll cycle's
+  /// extras (CSI aggregates, camera motion, SDR sweep peaks). Only
+  /// runs while a bench recording is active; never throws.
+  void _feedBenchExtras(_DriverPoller p) {
+    if (!benchRecorder.isRecording) return;
+    try {
+      final d = p.driver;
+      if (d is GenericSensorDriver) {
+        final now = DateTime.now();
+        for (final o in d.liveCsiObservations(now)) {
+          final key = '${o.sensorId}@${o.timestamp.toIso8601String()}';
+          if (_seenCsi.add(key)) benchRecorder.recordCsi(o);
+        }
+        if (_seenCsi.length > 5000) _seenCsi.clear();
+      }
+      if (d is SdrDriver) {
+        for (final s in d.latestSweepSteps) {
+          final key = '${s.sweepId}:${s.stepIndex}';
+          if (_seenSweep.add(key)) benchRecorder.recordSweep(s);
+        }
+        if (_seenSweep.length > 5000) _seenSweep.clear();
+      }
+    } catch (_) {}
+  }
+
   /// Replay a recording through the live detector pipeline: stops live
   /// pollers, runs the CSV on its own clock with a fresh tripwire.
   Future<void> startReplay(String path, {double speed = 1.0}) async {
+    // Claim replaying BEFORE any await: Fetch traffic auto-starts
+    // live polling, and a datagram in the recorder-stop window
+    // would mix live pollers into the replay session.
+    replaying = true;
     stop();
     // A recording in progress would swallow the replayed samples into
     // its tuning CSV (they flow through _tickPoller). Stop it first —
@@ -3687,7 +4943,6 @@ class AppState extends ChangeNotifier {
     if (recorder.isRecording) {
       await recorder.stop();
     }
-    replaying = true;
     _tripwire = _newTripwire();
     _tracker.reset();
     _clearTrackState();
@@ -3725,15 +4980,28 @@ class AppState extends ChangeNotifier {
 
   void stopReplay() {
     replaying = false;
-    stop();
+    // Operator pressed STOP REPLAY: Fetch traffic must not
+    // immediately auto-start live monitoring under them.
+    stop(operator: true);
     connectionLabel = 'Idle — press Start';
     notifyListeners();
   }
 
-  void stop() {
+  /// [operator] true only from the STOP button: records the explicit
+  /// stop so Fetch-traffic auto-start does not immediately undo it.
+  /// Internal restarts (start/settings/replay) pass false.
+  void stop({bool operator = false}) {
+    if (operator) _operatorStopped = true;
+    // Experimental: stop serving the feed, and finish any bench
+    // recording so the session file is written, not lost.
+    if (benchRecorder.isRecording) unawaited(stopBenchRecording());
+    unawaited(feedServer.stop());
     _startPending = false;
-    _autoConnect?.stop();
-    _autoConnect = null;
+    // Home discovery keeps listening after Stop: the list stays
+    // live (a radio plugged in while idle is still auto-added) —
+    // only the pollers stop. The sync runs at the END of stop(),
+    // after the pollers clear, so ad-hoc rows (SIMULATED mesh)
+    // vanish instead of lingering.
     // The throw point belongs to the Fetch session: once Fetch
     // polling stops, the recorded throw position goes stale (the
     // ball may have been picked up, re-thrown, or packed away), so
@@ -3766,6 +5034,7 @@ class AppState extends ChangeNotifier {
     _zerotierRecheckTimer = null;
     _simDriver = null;
     polling = false;
+    _syncHomeConfigs();
     notifyListeners();
   }
 
@@ -3788,8 +5057,18 @@ class AppState extends ChangeNotifier {
           recorder.record(r);
         }
       }
+      // Experimental bench recording: the same raw samples, with
+      // dip_db + truth added by the bench recorder (recorder.dart
+      // alone cannot feed the benches). Never during replay.
+      if (benchRecorder.isRecording && !replaying) {
+        for (final r in raw) {
+          benchRecorder.recordLink(r);
+        }
+      }
+      _feedBenchExtras(p);
       p.status.lastPoll = DateTime.now();
       p.status.linkCount = raw.length;
+      p.status.eventsHeard = p.driver.eventsHeard;
       // Only drivers whose empty poll means "broken" get an error
       // here. Display-only drivers (Fetch, Camera) never emit links
       // — their silence is normal, and flagging it would permanently
@@ -3808,6 +5087,24 @@ class AppState extends ChangeNotifier {
           continue;
         }
         _lastSampleTs[r.linkKey] = r.timestamp;
+        // Unauthenticated Meshtastic samples are UNTRUSTED fusion
+        // input: a spoofed/unsigned packet must never trip the
+        // tripwire (corroborate/upgrade, never veto — see the
+        // Meshtastic hygiene doc and the v0.31.0 CHANGELOG). They
+        // are still recorded to history below so the link stays
+        // visible as evidence, but they skip `_tripwire.process`
+        // entirely — no enrichment, so history carries the raw
+        // sample (dip 0, baseline/threshold NaN) and the dip-series
+        // chart shows no dip for unauthenticated mesh links.
+        if (p.driver is MeshtasticDriver && !r.authenticated) {
+          enrichedAll.add(r);
+          final h = history.putIfAbsent(r.linkKey, () => []);
+          h.add(r);
+          while (h.length > maxHistory) {
+            h.removeAt(0);
+          }
+          continue;
+        }
         final enriched = _tripwire.process(r);
         enrichedAll.add(enriched);
         final h = history.putIfAbsent(enriched.linkKey, () => []);
@@ -3833,8 +5130,17 @@ class AppState extends ChangeNotifier {
       ];
       // No audible alert for replayed detections: the operator is
       // rehearsing, not watching a live mesh.
-      if (classified.isNotEmpty && !replaying) unawaited(_alert(AlertKind.detection));
+      if (classified.isNotEmpty && !replaying) {
+        unawaited(_alert(AlertKind.detection));
+      }
       events.insertAll(0, classified);
+      // Experimental: trip events are B17 trip data for the bench
+      // recording (timestamps + link context).
+      if (benchRecorder.isRecording) {
+        for (final e in classified) {
+          benchRecorder.recordTrip(e);
+        }
+      }
       // Episodes that ended this poll: the confirm-time event only saw
       // the first couple of polls, so write back the true duration and
       // peak and classify again on the real episode (the model was
@@ -3867,6 +5173,12 @@ class AppState extends ChangeNotifier {
       // unmuted, not replaying). Never throws, never blocks the tick.
       if (drv is FetchDriver) _maybeAnnounceFetchTrips(drv);
       _refreshConnectionLabel();
+      // Experimental: broadcast the live snapshot to web clients.
+      // The mesh is untouched — this only publishes what the node
+      // already observes.
+      if (feedServer.isServing) {
+        feedServer.broadcastSnapshot(feedSnapshot());
+      }
       error = null;
     } catch (e) {
       if (!_pollers.contains(p)) return;
@@ -4010,11 +5322,41 @@ class AppState extends ChangeNotifier {
         if (age.isNegative) continue; // clock skew: not evidence
         final horizon = stalenessHorizonFor(o.type);
         if (age > horizon) continue; // stale: the AV-FDTI zero-weight case
+        // Resolve the sensor's field position: lat/lon when the
+        // observation carries it; VOXL DETECTs resolve through the
+        // node's latest usable VIO pose (§7.5) — no usable pose,
+        // no vote (silence is the safe default).
+        double sensorX;
+        double sensorY;
+        double? sensorHeading;
         final slat = o.sensorLat;
         final slon = o.sensorLon;
-        if (slat == null || slon == null) continue; // no geometry, no vote
-        final m = latLonToMeters(slat, slon, origin.lat, origin.lon);
-        final c = o.corroborationFor(t, sensorX: m.x, sensorY: m.y);
+        if (slat != null && slon != null) {
+          final m = latLonToMeters(slat, slon, origin.lat, origin.lon);
+          sensorX = m.x;
+          sensorY = m.y;
+          // A DETECT that carries lat/lon still takes its heading
+          // from the node's usable VIO pose, so a nose-relative
+          // bearing can resolve (same source as the pose-position
+          // branch below; position stays lat/lon — only the
+          // heading is filled from the pose).
+          if (o.type == SensorObsType.detect) {
+            sensorHeading =
+                _voxlDetectGeometry(o.sensorId, now)?.headingDeg;
+          }
+        } else if (o.type == SensorObsType.detect) {
+          final g = _voxlDetectGeometry(o.sensorId, now);
+          if (g == null) continue; // no usable pose: no geometry, no vote
+          sensorX = g.x;
+          sensorY = g.y;
+          sensorHeading = g.headingDeg;
+        } else {
+          continue; // no geometry, no vote
+        }
+        final c = o.corroborationFor(t,
+            sensorX: sensorX,
+            sensorY: sensorY,
+            sensorHeadingDeg: sensorHeading);
         if (c.boost <= 0) continue; // silence: never a penalty
         final w = reliabilityGate(
           alignmentQuality: c.quality,
@@ -4043,14 +5385,87 @@ class AppState extends ChangeNotifier {
     // CoT emitter coincidences: upgrade-only, freshness-weighted,
     // never subtractive (predator_integration_spec.md).
     gated.addAll(_emitterCoincidences(now, t));
+    // AryaOS cooperative broadcasts: upgrade-only, freshness-
+    // weighted, never subtractive, never originating (aryaos_cot).
+    gated.addAll(_cooperativeCoincidences(now, t));
     // WPP-IDP: upgrade-only existence evidence; moving-node events
     // contribute exactly 0 (ego-motion gate).
     gated.addAll(_wppIdpCorroborations(now));
+    // ML drone-type guess (contract §4): upgrade-only corroboration
+    // from the freshest ML-classified event in this track's window.
+    // A likely-noise flag withholds the upgrade (gateWeight exactly
+    // 0) while the event itself stays visible — the merger never
+    // subtracts.
+    final mlType = _freshMlTypeCorroboration(now, t);
+    if (mlType != null) gated.add(mlType);
     return mergeTrackConfidence(
       baseConfidence: rfCoreConfidence(linksUsed: t.linksUsed),
       contributions: gated,
       trackConsistent: _consistencyMonitor.consistent,
     );
+  }
+
+  /// Freshest ML type-guess corroboration for track [t]
+  /// (contract §4).
+  ///
+  /// Track linkage, stated honestly: [TrackEstimate] carries no link
+  /// identities (only a timestamp, a fix position, and a link COUNT),
+  /// so the lookup is scoped by the track's own TIME WINDOW — an
+  /// event qualifies only if it closed at or before this fix and
+  /// within 60 s before it. An event newer than the fix cannot have
+  /// fed it; an older one belongs to an earlier fix or a different
+  /// target. The 60 s freshness-vs-now check still applies on top.
+  ///
+  /// Scanning is newest-first (the [events] list is newest-first)
+  /// and skips events that produced NO verdict — UNKNOWN, below the
+  /// 0.60 merger floor, or missing fields return null from
+  /// [mlDroneTypeCorroboration], so a fresh non-verdict no longer
+  /// blocks an older qualifying guess. The scan STOPS at the first
+  /// event that did produce a verdict, INCLUDING a flagged
+  /// zero-weight one: the freshest verdict is the track's type
+  /// evidence, and a likely-noise flag on it withholds the upgrade
+  /// rather than letting an older guess override it. Returns null
+  /// when no event in the window produced a verdict.
+  GatedCorroboration? _freshMlTypeCorroboration(
+      DateTime now, TrackEstimate t) {
+    for (final e in events) {
+      if (e.droneType == null) continue;
+      // Track window: closed at or before this fix, within 60 s.
+      final behindFix = t.timestamp.difference(e.timestamp);
+      if (behindFix.isNegative) continue; // closed after this fix
+      if (behindFix > const Duration(seconds: 60)) continue;
+      final age = now.difference(e.timestamp);
+      if (age.isNegative) continue; // clock skew: not evidence
+      if (age > const Duration(seconds: 60)) continue; // stale: no vote
+      final c = mlDroneTypeCorroboration(e);
+      if (c == null) continue; // no verdict: keep looking
+      return c;
+    }
+    return null;
+  }
+
+  /// Field position + heading for a VOXL node's DETECTs, from its
+  /// latest usable VIO pose — or null when there is none.
+  ///
+  /// V1 ANCHOR ASSUMPTION: the VIO origin (takeoff point) is taken
+  /// to coincide with the GPS origin — the drone launches from the
+  /// operator's position. The pose's FRD offsets are rotated into
+  /// the field ENU frame by the pose heading (see
+  /// [VoxlPoseObservation.fieldOffsetMeters]). If the drone takes
+  /// off far from the origin, DETECT bearings corroborate against
+  /// a wrong drone position; the ±25° bearing gate and the 0.15
+  /// max boost bound the damage, and a GPS position for the drone
+  /// (spec §11 follow-up) removes the assumption entirely. A pose
+  /// without a heading cannot be rotated, so it yields no geometry.
+  ({double x, double y, double headingDeg})? _voxlDetectGeometry(
+      String sensorId, DateTime now) {
+    final node = voxlNodes[sensorId];
+    final pose = node?.usablePoseAt(now);
+    if (pose == null) return null;
+    final h = pose.headingDeg;
+    if (h == null) return null;
+    final off = pose.fieldOffsetMeters(h);
+    return (x: off.x, y: off.y, headingDeg: h);
   }
 
   /// CSI corroborations for the merger (esp32_csi_pipeline_spec.md).
@@ -4264,7 +5679,11 @@ class AppState extends ChangeNotifier {
   /// Collect static RSS into the guided routine's accumulator while
   /// calibrating. Only nodes flagging `calib` in their beacon count
   /// toward the fit (a node mid-reboot must not contaminate it);
-  /// mesh (non-ESP32) links are always eligible.
+  /// mesh (non-ESP32) links are always eligible — except
+  /// unauthenticated Meshtastic samples, which are UNTRUSTED: a
+  /// spoofed dip during calibration must not bias that link's median
+  /// or the path-loss fit (same gate as the tripwire, see
+  /// `_tickPoller`).
   void _accumulateCalibration(List<LinkSample> samples) {
     final calibNodes = <String>{};
     for (final p in _pollers) {
@@ -4274,6 +5693,9 @@ class AppState extends ChangeNotifier {
     for (final s in samples) {
       final level = s.snr;
       if (level == null || !level.isFinite) continue;
+      if (driverOf(s.fromNode) == 'meshtastic' && !s.authenticated) {
+        continue;
+      }
       if (driverOf(s.fromNode) == 'esp32' &&
           !calibNodes.contains(s.fromNode.replaceFirst('esp32:', ''))) {
         continue;
@@ -4715,44 +6137,111 @@ class AppState extends ChangeNotifier {
     events[i] = _classifyEvent(next, pollInterval);
   }
 
+  /// Run the embedded classifiers over a freshly closed crossing event.
+  /// The tripwire stays the detector — these only attach heuristic
+  /// labels (with confidence) describing the disturbance shape.
+  ///
+  /// All three models run on the SAME dip series and mesh context
+  /// (SDR driver excluded, same guard as the disturbance classifier).
+  /// Each model is independent: a null model or an exception leaves
+  /// that model's fields unset and the event otherwise unchanged.
   CrossingEvent _classifyEvent(CrossingEvent e, double pollInterval) {
-    final clf = _classifier;
-    if (clf == null) return e;
-    // The model was trained on mesh-link dips. A spectrum band's energy
-    // rise is a different physical thing; a PASSING/LINGERING label on
-    // it would be a confident-looking guess about the wrong signal.
-    if (driverOf(e.linkKey) == 'sdr') return e;
+    // Per-event containment (contract §4): the whole body runs
+    // inside one try/catch so a preamble failure (NaN/inf
+    // durationSecs, pollInterval == 0 -> Infinity.round() throws)
+    // returns the event unclassified instead of propagating into
+    // _tickPoller and dropping the entire poll batch. The three
+    // per-model blocks keep their own guards as well, so one model
+    // failing still lets the others attach their results.
     try {
-      final h = history[e.linkKey];
-      if (h == null || h.length < 4) return e;
-      final n =
-          (e.durationSecs / pollInterval).round().clamp(4, h.length);
-      final dips =
-          h.sublist(h.length - n).map((s) => s.dip).toList();
-      final now = DateTime.now();
-      final activeDrivers = <String>{};
-      var simulLinks = 0;
-      history.forEach((key, samples) {
-        if (samples.isEmpty || driverOf(key) == 'sdr') return;
-        final last = samples.last;
-        if (last.isDisturbed(settings.dipThreshold) &&
-            now.difference(last.timestamp).inSeconds < 5) {
-          simulLinks++;
-          activeDrivers.add(driverOf(last.linkKey));
+    // The models were trained on mesh-link dips. A spectrum band's
+    // energy rise is a different physical thing; a PASSING/LINGERING
+    // label on it would be a confident-looking guess about the wrong
+    // signal.
+    if (driverOf(e.linkKey) == 'sdr') return e;
+    final h = history[e.linkKey];
+    if (h == null || h.length < 4) return e;
+    final n =
+        (e.durationSecs / pollInterval).round().clamp(4, h.length);
+    final dips =
+        h.sublist(h.length - n).map((s) => s.dip).toList();
+    final threshold = h.last.effectiveThreshold(settings.dipThreshold);
+    final now = DateTime.now();
+    final activeDrivers = <String>{};
+    var simulLinks = 0;
+    history.forEach((key, samples) {
+      if (samples.isEmpty || driverOf(key) == 'sdr') return;
+      final last = samples.last;
+      if (last.isDisturbed(settings.dipThreshold) &&
+          now.difference(last.timestamp).inSeconds < 5) {
+        simulLinks++;
+        activeDrivers.add(driverOf(last.linkKey));
+      }
+    });
+    final crossDriver = activeDrivers.length > 1;
+    final meshLinks =
+        history.keys.where((k) => driverOf(k) != 'sdr').length;
+
+    var out = e;
+    final clf = _classifier;
+    if (clf != null) {
+      try {
+        final features = extractDisturbanceFeatures(
+          dips: dips,
+          threshold: threshold,
+          durationSecs: e.durationSecs,
+          simulLinks: simulLinks,
+          crossDriver: crossDriver,
+          meshLinks: meshLinks,
+        );
+        final (label, conf) = clf.classify(features);
+        if (conf > 0) out = out.copyWith(aiLabel: label, aiConfidence: conf);
+      } catch (_) {
+        // Model had no answer: attach no label, event unchanged.
+      }
+    }
+    final typeClf = _droneTypeClassifier;
+    if (typeClf != null) {
+      try {
+        final features = extractDroneTypeFeatures(
+          dips: dips,
+          threshold: threshold,
+          durationSecs: e.durationSecs,
+          simulLinks: simulLinks,
+          crossDriver: crossDriver,
+          meshLinks: meshLinks,
+          sizeEstimate: e.sizeEstimate,
+        );
+        final (label, conf) = typeClf.classify(features);
+        if (conf > 0) {
+          out = out.copyWith(droneType: label, droneTypeConfidence: conf);
         }
-      });
-      final features = extractDisturbanceFeatures(
-        dips: dips,
-        threshold: h.last.effectiveThreshold(settings.dipThreshold),
-        durationSecs: e.durationSecs,
-        simulLinks: simulLinks,
-        crossDriver: activeDrivers.length > 1,
-        meshLinks: history.keys.where((k) => driverOf(k) != 'sdr').length,
-      );
-      final (label, conf) = clf.classify(features);
-      if (conf <= 0) return e; // model had no answer: attach no label
-      return e.copyWith(aiLabel: label, aiConfidence: conf);
+      } catch (_) {
+        // Model had no answer: attach no type guess, event unchanged.
+      }
+    }
+    final noise = _noiseFilter;
+    if (noise != null) {
+      try {
+        final features = extractNoiseFeatures(
+          dips: dips,
+          threshold: threshold,
+          durationSecs: e.durationSecs,
+          simulLinks: simulLinks,
+          crossDriver: crossDriver,
+          viaVariance: e.viaVariance,
+          direction: e.direction,
+        );
+        final score = noise.noiseScore(features);
+        if (score.isFinite) out = out.copyWith(noiseScore: score);
+      } catch (_) {
+        // Model had no answer: attach no noise score, event unchanged.
+      }
+    }
+    return out;
     } catch (_) {
+      // Preamble (or any unguarded step) failed: return the event
+      // exactly as it arrived — unclassified, tripwire data intact.
       return e;
     }
   }
@@ -4821,6 +6310,26 @@ class AppState extends ChangeNotifier {
             ts: e.timestamp,
             label: e.aiLabel!,
             confidence: e.aiConfidence!,
+          ));
+        }
+        // ML drone-type guess as a second INFERENCE_EVENT beside the
+        // disturbance one, labeled as an ML estimate by its model
+        // name. A forced-UNKNOWN guess (confidence as low as ~0.25)
+        // is not evidence about the target and never leaves the
+        // device. The noise flag is NOT emitted: the ZMeta observation
+        // schema carries no free-form flag field, and the contract
+        // forbids inventing schema — the flag stays a local display.
+        if (e.droneType != null &&
+            e.droneType != 'UNKNOWN' &&
+            e.droneTypeConfidence != null) {
+          final obsId = (obs['event'] as Map)['event_id'] as String;
+          await send(zmetaInference(
+            platformId: platform,
+            observationId: obsId,
+            ts: e.timestamp,
+            label: e.droneType!,
+            confidence: e.droneTypeConfidence!,
+            modelName: 'outride-drone-type-clf',
           ));
         }
       }
@@ -4910,14 +6419,26 @@ class AppState extends ChangeNotifier {
 
   Future<void> _loadZmetaSettings() async {
     try {
+      // ArcGIS key lives ONLY in secure storage; load it on
+      // every boot path (fresh install has no settings JSON
+      // yet, but may already hold a stored key).
+      settings.arcgisApiKey = await ArcGisKeyStore.load();
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_zmetaSettingsKey);
       if (raw == null) {
         // Fresh install — no stored settings. Resolve the simulated
         // default now (LIVE on real apps; the web sim always runs
-        // simulated) so the first frame already shows the right pill.
-        settings.simulatedMode =
-            resolveSimulatedMode(stored: null, isWeb: _isWeb);
+        // simulated — except the experimental web build, which is a
+        // live-feed client, default LIVE) so the first frame already
+        // shows the right pill.
+        settings.simulatedMode = resolveSimulatedMode(
+          stored: null,
+          isWeb: _isWeb,
+          isExperimentalBuild: kIsExperimentalBuild,
+        );
+        // The watcher switch follows the resolved mode from boot (B1).
+        _applyWatcherSwitch();
+        _settingsLoaded = true;
         return;
       }
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
@@ -4930,6 +6451,7 @@ class AppState extends ChangeNotifier {
       settings.simulatedMode = resolveSimulatedMode(
         stored: storedSim is bool ? storedSim : null,
         isWeb: _isWeb,
+        isExperimentalBuild: kIsExperimentalBuild,
       );
     } catch (_) {
       // Corrupt prefs: keep defaults.
@@ -4944,9 +6466,14 @@ class AppState extends ChangeNotifier {
     // after the next settings save.
     _applySkydioSettings();
     unawaited(_configureCot());
+    unawaited(_configureCooperativeFeeds());
+    unawaited(_configureAdos());
+    // Persisted Mayara enable must start polling at boot like
+    // every other feed — without this it only ever started on
+    // a settings save / toggle after relaunch.
+    _configureMayara();
     // v0.29.3: the web tile loader follows the persisted tile
     // source from boot (USGS only, else USGS Topo).
-    syncWebTileSource();
     // Cloudflare auto-path: one boot evaluation now that the persisted
     // settings are in — if a Cloudflare-mode ingest URL is stored and
     // the hub answers, the transport selects HTTPS by itself.
@@ -4956,11 +6483,21 @@ class AppState extends ChangeNotifier {
     // join is stored and the tunnel is up, the transport selects
     // 'zerotier' by itself.
     unawaited(evaluateZerotierPath());
+    // WireGuard tunnel: one boot evaluation too — detection only, so
+    // the Tunnels & Feeds row reads UP/DOWN from the first frame.
+    unawaited(evaluateWireguardPath());
     // Start the re-check timer from boot (see _startCloudflareRecheckTimer):
     // a hub that comes up later must connect without anyone opening
     // Settings first.
     _startCloudflareRecheckTimer();
     _startZerotierRecheckTimer();
+    // The persisted settings are in: re-apply the watcher switch
+    // (B1). The load is async, so discovery may already have
+    // started on the constructor defaults — this stops the
+    // coordinator before its first 5 s tick when the stored setting
+    // is OFF or the mode is simulated.
+    _applyWatcherSwitch();
+    _settingsLoaded = true;
     notifyListeners();
   }
 
@@ -4975,42 +6512,48 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> addRadio(RadioConfig c) async {
+    // Dispose-safe (S2): a late watcher/announce callback must not
+    // add a config — and notify — after AppState is gone.
+    if (_disposed) return;
     radioConfigs.add(c);
     await _saveRadios();
     if (polling && !settings.simulatedMode) start();
+    _syncHomeConfigs();
     notifyListeners();
   }
 
-  /// (Re)start the device auto-connect coordinator. Called at the end
-  /// of start() and when the auto-connect setting changes. Never
-  /// removes configs — a watcher only ADDS validated devices.
-  void _startAutoConnect() {
-    _autoConnect?.stop();
-    _autoConnect = null;
-    if (!settings.autoConnectSilvusUsb || settings.simulatedMode) return;
-    _autoConnect = DeviceAutoConnect(
-      watchers: [
-        SilvusUsbWatcher(
-          // Skip the handshake for radios we already poll — the
-          // closure reads the live config list each tick.
-          knownAddresses: () => {
-            for (final c in radioConfigs)
-              if (c.driverId == 'silvus') c.address,
-          },
-        ),
-      ],
-      onCandidate: _onAutoConnectCandidate,
-      isKnown: (familyId, address) => radioConfigs.any(
-        (c) => c.driverId == familyId && c.address == address,
-      ),
+  /// Apply the Silvus-USB auto-connect switch (+ live mode) to the
+  /// home discovery watchers. The switch must hold from boot, not
+  /// only after the first Start: the watcher coordinator defaults
+  /// ON, so a stored OFF (or simulated mode) would otherwise be
+  /// violated from boot until Start (B1). Applied at construction
+  /// (defaults), after the persisted settings load, before discovery
+  /// starts, and on every settings save.
+  void _applyWatcherSwitch() {
+    homeDiscovery.setWatchersEnabled(
+      settings.autoConnectSilvusUsb && !settings.simulatedMode,
     );
-    _autoConnect!.start();
+  }
+
+  /// (Re)start the device auto-connect watchers. Called at the end
+  /// of start() and when the auto-connect setting changes. The
+  /// coordinator itself lives in [homeDiscovery] now (same Silvus
+  /// USB watcher, same 5 s cadence) — this only flips its switch
+  /// and refreshes the home list. Watchers never remove configs —
+  /// a watcher only ADDS validated devices.
+  void _startAutoConnect() {
+    _applyWatcherSwitch();
+    _syncHomeConfigs();
   }
 
   /// A validated device appeared. Dedupe by driverId+address (an
   /// interface flap must not clone the config), then add it — addRadio
   /// restarts polling so the new driver starts immediately.
   Future<void> _onAutoConnectCandidate(AutoConnectCandidate c) async {
+    // Defense in depth for B1: a candidate whose poll started before
+    // the switch flipped off must not add a config after the fact.
+    // (The coordinator itself only runs while the switch is on.)
+    if (!settings.autoConnectSilvusUsb || settings.simulatedMode) return;
     final known = radioConfigs.any(
       (r) => r.driverId == c.familyId && r.address == c.address,
     );
@@ -5027,8 +6570,830 @@ class AppState extends ChangeNotifier {
   Future<void> setAutoConnectSilvusUsb(bool v) async {
     settings.autoConnectSilvusUsb = v;
     await _saveSettings();
-    if (polling && !settings.simulatedMode) _startAutoConnect();
+    _startAutoConnect();
     notifyListeners();
+  }
+
+  // ---- Home page: discovery + connection list ----
+
+  static const _knownDevicesKey = 'rf_sentry_known_devices_v1';
+
+  /// Build the home discovery coordinator and start it from boot.
+  /// The web sim has no UDP socket, so it keeps remembered rows
+  /// only — its listener never starts. Failure-safe throughout: a
+  /// bind failure is recorded on the coordinator, never thrown.
+  void _initHomeDiscovery() {
+    homeDiscovery = _homeDiscoveryOverride ??
+        HomeDiscovery(
+          watchers: [
+            SilvusUsbWatcher(
+              knownAddresses: () => radioConfigs
+                  .where((r) => r.driverId == 'silvus')
+                  .map((r) => r.address)
+                  .toSet(),
+              onHandshakeFailure: (ip) {
+                if (_disposed) return;
+                homeDiscovery.notePlugInReport(PlugInReport(
+                  id: 'silvus@$ip',
+                  name: 'Silvus radio (USB)',
+                  kind: PlugInKind.radio,
+                  outcome: PlugInOutcome.cannotConnect,
+                  reason:
+                      "Can't connect: the USB link is up but the radio did not answer its handshake at $ip.",
+                  nextStep:
+                      'Check the radio has power and finished booting, then replug the USB cable.',
+                  transport: 'USB',
+                  familyId: 'silvus',
+                  port: 'USB · $ip',
+                ));
+              },
+            ),
+          ],
+          onCandidate: _onAutoConnectCandidate,
+          onAnnounce: _onHomeAnnounce,
+          onFetchTraffic: _onHomeFetchTraffic,
+          loadKnown: () async {
+            final prefs = await SharedPreferences.getInstance();
+            return prefs.getString(_knownDevicesKey);
+          },
+          saveKnown: (raw) async {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setString(_knownDevicesKey, raw);
+          },
+        );
+    homeDiscovery.addListener(() {
+      if (!_disposed) notifyListeners();
+    });
+    // Apply the switch now, on the settings as they stand (defaults
+    // at construction; the persisted load re-applies it below): the
+    // watcher coordinator defaults ON, and discovery starts from the
+    // app shell before the first Start ever runs (B1).
+    _applyWatcherSwitch();
+    if (_isWeb) {
+      // The web sim has no UDP socket, so it keeps the remembered
+      // rows only — store-only start, then the saved configs sync
+      // over them. (S1: the old early return skipped both, so the
+      // web list was always empty despite the comment above.)
+      unawaited(_radiosReady.then((_) async {
+        await homeDiscovery.startStoreOnly();
+        if (!_disposed) _syncHomeConfigs();
+      }));
+      return;
+    }
+    // Discovery is NOT started here. HomeDiscovery owns periodic
+    // timers (staleness sweep, watcher polls); starting them in the
+    // constructor would leave pending timers in every widget test
+    // that pumps an AppState, and flutter_test checks timers before
+    // tearDowns run. The app shell starts discovery from its own
+    // initState instead (main.dart), and tests start it explicitly.
+    // Configs load async; sync once they land so remembered rows
+    // promote to config rows instead of doubling up.
+    unawaited(_radiosReady.then((_) {
+      if (!_disposed) _syncHomeConfigs();
+    }));
+  }
+
+  /// Starts home-page discovery (passive UDP 49160 listen, USB
+  /// watcher, remembered-device revalidation). Called by the app
+  /// shell's initState (see main.dart) — not the constructor, so
+  /// widget tests pumping an AppState do not inherit its timers.
+  /// Idempotent; safe to call more than once.
+  void startHomeDiscovery() {
+    if (_isWeb) {
+      // Store-only: remembered rows, no listener, no watchers.
+      unawaited(homeDiscovery.startStoreOnly().then((_) {
+        if (!_disposed) _syncHomeConfigs();
+      }));
+      return;
+    }
+    // Apply the stored switch before the first watcher poll: the
+    // persisted settings load is async, so the constructor-time
+    // default (ON) may still be standing here (B1).
+    _applyWatcherSwitch();
+    unawaited(homeDiscovery.start());
+    // Universal plug-in detection: anything plugged in after launch
+    // is identified; cameras auto-connect to the list-first camera
+    // list, radios/sensors auto-connect where a safe driver exists,
+    // otherwise the operator gets a plain reason banner. Read-only
+    // OS enumeration; never opens/writes a device.
+    _usbPlugInWatcher ??= UsbPlugInWatcher(
+      onReport: (r) {
+        if (_disposed || settings.simulatedMode) return;
+        var report = r;
+        if (r.kind == PlugInKind.camera &&
+            r.outcome == PlugInOutcome.connecting) {
+          // Make the claim real: acquire the shared camera hub so
+          // the camera actually lands in the list-first camera
+          // list (deactivated until ACTIVATE). Released on dispose.
+          if (!_pluginHubAcquired) {
+            _pluginHubAcquired = true;
+            UniversalCameraHub.acquire();
+          }
+        }
+        if (r.familyId == 'silvus' &&
+            r.outcome == PlugInOutcome.connecting &&
+            !settings.autoConnectSilvusUsb) {
+          report = PlugInReport(
+            id: r.id,
+            name: r.name,
+            kind: r.kind,
+            outcome: PlugInOutcome.cannotConnect,
+            reason:
+                "Can't auto-connect: Silvus USB auto-connect is switched off in Settings.",
+            nextStep: 'Turn it on, or add the radio manually in Radios & Networks.',
+            transport: r.transport,
+            familyId: r.familyId,
+            port: r.port,
+          );
+        }
+        homeDiscovery.notePlugInReport(report);
+      },
+      onRemoved: (ids) {
+        if (_disposed) return;
+        for (final id in ids) {
+          homeDiscovery.notePlugInCleared(id);
+        }
+      },
+    )..start();
+  }
+
+  UsbPlugInWatcher? _usbPlugInWatcher;
+  bool _pluginHubAcquired = false;
+
+  /// A `sensor_announce` arrived (any kind). The SENSOR BUS is the
+  /// ingest path that turns announces and their observations into
+  /// fusion input, so add it once when it is missing — exactly the
+  /// pair the FETCH add form adds. Never re-enables an operator's
+  /// explicit off: a disabled SENSOR BUS stays disabled.
+  Future<void> _onHomeAnnounce(GenericAnnounce a) async {
+    if (radioConfigs.any((c) => c.driverId == 'sensor')) return;
+    await addRadio(RadioConfig(
+      driverId: 'sensor',
+      address: '',
+      label: 'SENSOR BUS',
+      pollInterval: settings.pollInterval,
+    ));
+  }
+
+  /// Fetch/LR20 bridge traffic heard on UDP 49160. The bridge never
+  /// announces, so this is the only Fetch signal — answer it by
+  /// adding FETCH + SENSOR BUS when missing, the same pair the Add
+  /// Radio form adds (dedupe lives in [addFetchBall]), AND by
+  /// starting polling when it is not running: plugging the Fetch
+  /// in must make it appear by itself, with no START press
+  /// (Jeremy, Dec 16 — after an app relaunch the bridge was
+  /// sending, the config was enabled, LIVE mode was on, and the
+  /// Fetch tab never appeared because nobody had pressed START).
+  /// Guards: never in simulated mode, never after an explicit
+  /// operator STOP, never when every FETCH config is disabled
+  /// (an operator's explicit off stays off).
+  Future<void> _onHomeFetchTraffic() async {
+    if (_disposed || replaying) return;
+    if (!_radiosLoaded || !_settingsLoaded) return;
+    if (!radioConfigs.any((c) => c.driverId == 'fetch')) {
+      await addFetchBall();
+    }
+    if (_disposed || replaying || settings.simulatedMode || polling ||
+        _operatorStopped) {
+      return;
+    }
+    if (!radioConfigs.any((c) => c.driverId == 'fetch' && c.enabled)) {
+      return;
+    }
+    start();
+  }
+
+  /// Push the live config + poller state into the home list. Cheap
+  /// and change-gated (see [HomeDiscovery.syncConfigs]) — the
+  /// watchdog calls it every second while polling.
+  ///
+  /// The synced set is the radio configs PLUS any ad-hoc poller
+  /// (SIMULATED mesh, replay) that [start]/[startReplay] built
+  /// without adding to `radioConfigs` — otherwise the running mesh
+  /// itself would be missing from its own home page.
+  void _syncHomeConfigs() {
+    final configs = [...radioConfigs];
+    final indexByKey = <String, int>{
+      for (var i = 0; i < radioConfigs.length; i++)
+        homeKeyForConfig(radioConfigs, i): i,
+    };
+    for (final p in _pollers) {
+      // A poller built from a radio config shares that config object;
+      // an ad-hoc poller (SIMULATED mesh, replay) does not.
+      final at = configs.indexWhere((c) => identical(c, p.config));
+      final key = at >= 0
+          ? homeKeyForConfig(configs, at)
+          : '${p.config.driverId}@${p.config.address}';
+      if (indexByKey.containsKey(key)) continue;
+      configs.add(p.config);
+    }
+    // Poller status, keyed by home key. Matched by config identity:
+    // two FETCH balls share driverId+address, so only the config
+    // object tells their pollers apart (B2 — a driverId@address map
+    // collapsed both balls onto the second one's status).
+    final statusByKey = <String, DriverStatus>{};
+    for (final p in _pollers) {
+      final at = configs.indexWhere((c) => identical(c, p.config));
+      final key = at >= 0
+          ? homeKeyForConfig(configs, at)
+          : '${p.config.driverId}@${p.config.address}';
+      statusByKey[key] = p.status;
+    }
+    homeDiscovery.syncConfigs(
+      configs,
+      polling: polling,
+      statusByKey: statusByKey,
+      configIndexByKey: indexByKey,
+    );
+  }
+
+  /// The home page's device list: discovered + watched + remembered
+  /// + configured devices, merged and ranked by [HomeDiscovery].
+  List<HomeDevice> get homeDevices => [
+        ...homeDiscovery.devices,
+        _aryaosHomeDevice,
+        _sparrowHomeDevice,
+        _coopFeedHomeDevice(CoopFeed.airspace),
+        _coopFeedHomeDevice(CoopFeed.remoteIdSentinel),
+        _adosHomeDevice,
+        _mayaraHomeDevice,
+      ];
+
+  HomeDevice get _sparrowHomeDevice {
+    final endpoint =
+        '${settings.cotListenMulticastGroup}:${settings.cotListenMulticastPort}';
+    final listener = _cotListener;
+    final HomeDeviceStatus status;
+    final String reason;
+    if (!settings.sparrowEnabled) {
+      status = HomeDeviceStatus.needsOneTap;
+      reason = 'Tap to listen for Sparrow DroneID Remote ID / '
+          'DJI tracks as CoT (experimental, corroboration only; '
+          'enable TAK multicast output in DroneID settings)';
+    } else if (listener?.lastError != null) {
+      status = HomeDeviceStatus.unavailable;
+      reason = 'Listen failed: ${listener!.lastError}';
+    } else if (listener != null &&
+        listener.isListening &&
+        listener.cooperativeDroneCountFor(CooperativeFeed.sparrow) > 0) {
+      status = HomeDeviceStatus.connected;
+      final m =
+          listener.cooperativeDroneCountFor(CooperativeFeed.sparrow);
+      reason = '$m Sparrow track(s) heard on $endpoint';
+    } else {
+      status = HomeDeviceStatus.discovering;
+      reason = 'Listening on $endpoint — no Sparrow tracks yet '
+          '(broadcasts only; an RF-silent drone emits none)';
+    }
+    return HomeDevice(
+      key: 'sparrow@$endpoint',
+      familyId: 'sparrow',
+      address: endpoint,
+      displayName: 'Sparrow DroneID',
+      role: roleForFamily('sparrow'),
+      transport: 'COT MULTICAST',
+      port: 'UDP $endpoint',
+      status: status,
+      reason: reason,
+      source: HomeDeviceSource.config,
+      tapAction: settings.sparrowEnabled
+          ? HomeTapAction.none
+          : HomeTapAction.enableSparrow,
+    );
+  }
+
+  HomeDevice _coopFeedHomeDevice(CoopFeed feed) {
+    final enabled = feed == CoopFeed.airspace
+        ? settings.airspaceEnabled
+        : settings.remoteIdSentinelEnabled;
+    final count =
+        cooperativeFeedStore.countFor(feed, DateTime.now());
+    final hubError = NodeUdpHub.lastError;
+    final isAirspace = feed == CoopFeed.airspace;
+    return HomeDevice(
+      key: '${feed.wire}@udp49160',
+      familyId: feed.wire,
+      address: 'UDP 49160',
+      displayName: isAirspace
+          ? 'AIRSPACE Remote ID dongle'
+          : 'Remote ID sentinel',
+      role: roleForFamily(feed.wire),
+      transport: 'UDP BRIDGE',
+      port: 'UDP 49160',
+      status: !enabled
+          ? HomeDeviceStatus.needsOneTap
+          : hubError != null
+              ? HomeDeviceStatus.unavailable
+              : count > 0
+                  ? HomeDeviceStatus.connected
+                  : HomeDeviceStatus.discovering,
+      reason: !enabled
+          ? (isAirspace
+              ? 'Tap to listen for the AIRSPACE serial bridge '
+                  '(experimental, corroboration only)'
+              : 'Tap to listen for the remoteid-sentinel sidecar '
+                  'bridge + advisory spoof grading (experimental)')
+          : hubError != null
+              ? 'UDP 49160 listen failed: $hubError'
+              : count > 0
+                  ? '$count cooperative track(s) heard on UDP 49160'
+              : 'Listening on UDP 49160 — no bridge tracks yet '
+                  '(broadcasts only; an RF-silent drone emits none)',
+      source: HomeDeviceSource.config,
+      tapAction: enabled
+          ? HomeTapAction.none
+          : isAirspace
+              ? HomeTapAction.enableAirspace
+              : HomeTapAction.enableRemoteIdSentinel,
+    );
+  }
+
+  HomeDevice get _adosHomeDevice {
+    final host = settings.adosHost.trim();
+    final endpoint = host.isEmpty
+        ? 'no address set'
+        : 'http://${host.contains(':') ? host : '$host:8080'}';
+    final feed = _adosFeed;
+    return HomeDevice(
+      key: 'ados@$endpoint',
+      familyId: 'ados',
+      address: endpoint,
+      displayName: 'Altnautica ADOS',
+      role: roleForFamily('ados'),
+      transport: 'HTTP POLL (RX-ONLY)',
+      port: endpoint,
+      status: !settings.adosEnabled
+          ? HomeDeviceStatus.needsOneTap
+          : feed?.lastError != null
+              ? HomeDeviceStatus.unavailable
+              : feed?.lastOkAt != null
+                  ? HomeDeviceStatus.connected
+                  : HomeDeviceStatus.discovering,
+      reason: !settings.adosEnabled
+          ? 'Tap to poll ADOS telemetry + vision, GET-only '
+              '(experimental, corroboration only; set host + '
+              'pairing key in Settings)'
+          : feed?.statusLine ?? 'ADOS starting',
+      source: HomeDeviceSource.config,
+      tapAction: settings.adosEnabled
+          ? HomeTapAction.none
+          : HomeTapAction.enableAdos,
+    );
+  }
+
+  HomeDevice get _mayaraHomeDevice {
+    final host = MayaraFeed.sanitizeHost(settings.mayaraHost);
+    final endpoint = settings.simulatedMode
+        ? 'SIMULATED (no radar)'
+        : MayaraFeed.endpointLabelFor(host);
+    final feed = _mayaraFeed;
+    // Enabled but no address (and not simulated): that is an
+    // operator-action state, not "discovering" — the row must
+    // say no address set, matching the endpoint label.
+    final enabledNoHost =
+        settings.mayaraEnabled && !settings.simulatedMode && host.isEmpty;
+    return HomeDevice(
+      key: 'mayara@$endpoint',
+      familyId: 'mayara',
+      address: endpoint,
+      displayName: 'Mayara marine radar',
+      role: roleForFamily('mayara'),
+      transport: 'HTTP POLL (RX-ONLY)',
+      port: endpoint,
+      status: !settings.mayaraEnabled || enabledNoHost
+          ? HomeDeviceStatus.needsOneTap
+          : feed?.lastError != null
+              ? HomeDeviceStatus.unavailable
+              : feed?.lastOkAt != null
+                  ? HomeDeviceStatus.connected
+                  : HomeDeviceStatus.discovering,
+      reason: !settings.mayaraEnabled
+          ? 'Tap to poll Mayara ARPA radar targets, GET-only '
+              '(experimental, corroboration only; set host in '
+              'Settings; needs mayara-server + a marine radar)'
+          : enabledNoHost
+              ? 'Mayara enabled but no address set — set the '
+                  'host in Settings'
+              : feed?.statusLine ?? 'Mayara starting',
+      source: HomeDeviceSource.config,
+      tapAction: settings.mayaraEnabled
+          ? HomeTapAction.none
+          : HomeTapAction.enableMayara,
+    );
+  }
+
+  /// AryaOS cooperative-track row (EXPERIMENTAL): always present
+  /// in DEVICES so the gateway is discoverable; one tap starts
+  /// listening. Real endpoint only — the configured CoT listen
+  /// group/port, never an invented address.
+  HomeDevice get _aryaosHomeDevice {
+    final endpoint =
+        '${settings.cotListenMulticastGroup}:${settings.cotListenMulticastPort}';
+    final listener = _cotListener;
+    final HomeDeviceStatus status;
+    final String reason;
+    if (!settings.aryaosEnabled) {
+      status = HomeDeviceStatus.needsOneTap;
+      reason = 'Tap to listen for ADS-B / AIS / Remote ID / '
+          'DroneID tracks from an AryaOS gateway (experimental, '
+          'corroboration only)';
+    } else if (listener?.lastError != null) {
+      status = HomeDeviceStatus.unavailable;
+      reason = 'Listen failed: ${listener!.lastError}';
+    } else if (listener != null &&
+        listener.isListening &&
+        listener.cooperativeCount > 0) {
+      status = HomeDeviceStatus.connected;
+      final m = listener.cooperativeCount;
+      reason = '$m cooperative track${m == 1 ? '' : 's'} heard '
+          'on $endpoint';
+    } else if (listener == null || !listener.isListening) {
+      status = HomeDeviceStatus.discovering;
+      reason = 'Socket not started yet — endpoint $endpoint';
+    } else {
+      status = HomeDeviceStatus.discovering;
+      reason = 'Listening on $endpoint — no cooperative tracks '
+          'yet (broadcasts only; an RF-silent drone emits none)';
+    }
+    return HomeDevice(
+      key: 'aryaos@$endpoint',
+      familyId: 'aryaos',
+      address: endpoint,
+      displayName: 'AryaOS gateway',
+      role: roleForFamily('aryaos'),
+      transport: 'COT MULTICAST',
+      port: 'UDP $endpoint',
+      status: status,
+      reason: reason,
+      source: HomeDeviceSource.config,
+      tapAction: settings.aryaosEnabled
+          ? HomeTapAction.none
+          : HomeTapAction.enableAryaos,
+    );
+  }
+
+  /// BLE advertisers from the last scan ([wifi.ble]). Bluetooth is
+  /// scan-only in this app — there is no persistent BLE connection
+  /// — so rows read SEEN, never CONNECTED, and the list always
+  /// offers a one-tap scan first.
+  List<HomeDevice> get homeBleDevices {
+    final ble = wifi.ble;
+    if (ble.devices.isNotEmpty) {
+      return [
+        for (final d in ble.devices)
+          HomeDevice(
+            key: 'ble@${d.id}',
+            familyId: 'ble',
+            address: d.id,
+            displayName: d.name.isEmpty ? '(unnamed)' : d.name,
+            role: roleForFamily('ble'),
+            transport: 'BLE',
+            port: 'BLE ${d.id}',
+            status: HomeDeviceStatus.seen,
+            reason:
+                'Heard advertising — ${d.rssiDbm.toStringAsFixed(0)} dBm, never paired',
+            lastSeen: d.lastSeen,
+            source: HomeDeviceSource.ble,
+          ),
+      ];
+    }
+    if (ble.scanning) {
+      return [
+        HomeDevice(
+          key: 'ble@scanning',
+          familyId: 'ble',
+          address: '',
+          displayName: 'BLUETOOTH',
+          role: roleForFamily('ble'),
+          transport: 'BLE',
+          port: 'BLE',
+          status: HomeDeviceStatus.discovering,
+          reason: 'Scanning for Bluetooth advertisers…',
+          source: HomeDeviceSource.ble,
+        ),
+      ];
+    }
+    if (ble.scannedAt != null) {
+      return [
+        HomeDevice(
+          key: 'ble@none',
+          familyId: 'ble',
+          address: '',
+          displayName: 'BLUETOOTH',
+          role: roleForFamily('ble'),
+          transport: 'BLE',
+          port: 'BLE',
+          status: HomeDeviceStatus.needsOneTap,
+          reason: 'Nothing advertising nearby — tap to scan again',
+          tapAction: HomeTapAction.scanBle,
+          source: HomeDeviceSource.ble,
+        ),
+      ];
+    }
+    return [
+      HomeDevice(
+        key: 'ble@tap',
+        familyId: 'ble',
+        address: '',
+        displayName: 'BLUETOOTH',
+        role: roleForFamily('ble'),
+        transport: 'BLE',
+        port: 'BLE',
+        status: HomeDeviceStatus.needsOneTap,
+        reason: 'Bluetooth only advertises when scanned — one tap, no pairing',
+        tapAction: HomeTapAction.scanBle,
+        source: HomeDeviceSource.ble,
+      ),
+    ];
+  }
+
+  /// Wi-Fi access points the phone sees ([wifi.readings]). The list
+  /// is SEEN, never CONNECTED — these are the links the on-device
+  /// Wi-Fi sensor watches. Capped at 12, connected AP first, then
+  /// strongest signal.
+  List<HomeDevice> get homeWifiDevices {
+    if (!wifiVisionEnabled) {
+      return [
+        HomeDevice(
+          key: 'wifi@off',
+          familyId: 'wifi',
+          address: '',
+          displayName: 'WI-FI SENSING',
+          role: 'WI-FI ACCESS POINTS (IN VIEW)',
+          transport: 'WI-FI',
+          port: 'ON-DEVICE',
+          status: HomeDeviceStatus.needsOneTap,
+          reason: 'Wi-Fi sensing is off — tap to start watching nearby access points',
+          tapAction: HomeTapAction.startWifiSensing,
+          source: HomeDeviceSource.wifi,
+        ),
+      ];
+    }
+    final readings = wifi.readings;
+    if (readings.isEmpty) {
+      return [
+        HomeDevice(
+          key: 'wifi@listening',
+          familyId: 'wifi',
+          address: '',
+          displayName: 'WI-FI SENSING',
+          role: 'WI-FI ACCESS POINTS (IN VIEW)',
+          transport: 'WI-FI',
+          port: 'ON-DEVICE',
+          status: HomeDeviceStatus.discovering,
+          reason: 'Listening for nearby access points…',
+          source: HomeDeviceSource.wifi,
+        ),
+      ];
+    }
+    final sorted = [...readings]..sort((a, b) {
+        if (a.isConnected != b.isConnected) return a.isConnected ? -1 : 1;
+        return b.rssiDbm.compareTo(a.rssiDbm);
+      });
+    return [
+      for (final r in sorted.take(12))
+        HomeDevice(
+          key: 'wifi@${r.bssid}',
+          familyId: 'wifi',
+          address: r.bssid,
+          displayName: r.ssid.isEmpty ? '(hidden network)' : r.ssid,
+          role: 'WI-FI ACCESS POINT (IN VIEW)',
+          transport: 'WI-FI',
+          port: 'ON-DEVICE · ${r.bssid}',
+          status: HomeDeviceStatus.seen,
+          reason: r.isConnected
+              ? 'Connected to this access point'
+              : 'In view — ${r.rssiDbm.toStringAsFixed(0)} dBm',
+          source: HomeDeviceSource.wifi,
+        ),
+    ];
+  }
+
+  /// Tunnel / transport rows. Only rows with something real to say
+  /// appear: a join that is stored, a probe that has run, an ingest
+  /// URL that is set. Transport detail still lives on Tunnels &
+  /// Feeds — this is the at-a-glance list, not a second copy.
+  List<HomeDevice> get homeTransportDevices {
+    final out = <HomeDevice>[];
+    final hasZtJoin = settings.zerotierNetworkId.trim().isNotEmpty ||
+        settings.zmetaTargetZt.trim().isNotEmpty;
+    if (hasZtJoin) {
+      final (status, reason) = zerotierPathActive
+          ? (HomeDeviceStatus.connected, 'Tunnel up — ZMeta transport')
+          : zerotierTunnelDetected && zerotierPathReason == 'wireguard'
+              ? (
+                  HomeDeviceStatus.connected,
+                  'Tunnel up — WireGuard owns the transport'
+                )
+              : zerotierTunnelDetected
+                  ? (
+                      HomeDeviceStatus.unavailable,
+                      zerotierPathReason == 'not configured'
+                          ? 'Tunnel up — no ZMeta target set'
+                          : 'Tunnel $zerotierPathReason',
+                    )
+                  : (
+                      HomeDeviceStatus.unavailable,
+                      'Tunnel $zerotierPathReason',
+                    );
+      out.add(HomeDevice(
+        key: 'transport@zerotier',
+        familyId: 'zerotier',
+        address: settings.zerotierIp.isNotEmpty
+            ? settings.zerotierIp
+            : settings.zmetaTargetZt,
+        displayName: 'ZEROTIER',
+        role: 'TUNNEL (ZMETA TRANSPORT)',
+        transport: 'ZEROTIER',
+        port: settings.zerotierIp.isNotEmpty
+            ? 'ZT ${settings.zerotierIp}'
+            : 'ZEROTIER',
+        status: status,
+        reason: reason,
+        source: HomeDeviceSource.transport,
+      ));
+    }
+    if (wireguardTunnelDetected != null) {
+      final detected = wireguardTunnelDetected!;
+      out.add(HomeDevice(
+        key: 'transport@wireguard',
+        familyId: 'wireguard',
+        address: wireguardDetectedAddress ?? '',
+        displayName: 'WIREGUARD',
+        role: 'TUNNEL (ZMETA TRANSPORT)',
+        transport: 'WIREGUARD',
+        port: wireguardDetectedAddress ?? 'WIREGUARD',
+        status:
+            detected ? HomeDeviceStatus.connected : HomeDeviceStatus.unavailable,
+        reason: detected ? 'Tunnel up' : 'No WireGuard tunnel seen',
+        source: HomeDeviceSource.transport,
+      ));
+    }
+    if (settings.zmetaIngestUrl.trim().isNotEmpty) {
+      out.add(HomeDevice(
+        key: 'transport@cloudflare',
+        familyId: 'cloudflare',
+        address: settings.zmetaIngestUrl,
+        displayName: 'CLOUDFLARE (HTTPS)',
+        role: 'INGEST (ZMETA TRANSPORT)',
+        transport: 'HTTPS',
+        status: cloudflarePathActive
+            ? HomeDeviceStatus.connected
+            : HomeDeviceStatus.unavailable,
+        reason:
+            cloudflarePathActive ? 'HTTPS ingest live' : cloudflarePathReason,
+        source: HomeDeviceSource.transport,
+      ));
+    }
+    if (tailscaleTunnelDetected != null) {
+      final detected = tailscaleTunnelDetected!;
+      out.add(HomeDevice(
+        key: 'transport@tailscale',
+        familyId: 'tailscale',
+        address: tailscaleDetectedAddress ?? '',
+        displayName: 'TAILSCALE',
+        role: 'TUNNEL',
+        transport: 'TAILSCALE',
+        port: tailscaleDetectedAddress ?? 'TAILSCALE',
+        status:
+            detected ? HomeDeviceStatus.connected : HomeDeviceStatus.unavailable,
+        reason: detected ? 'Tunnel up' : 'No Tailscale tunnel seen',
+        source: HomeDeviceSource.transport,
+      ));
+    }
+    return out;
+  }
+
+  /// One-tap Fetch add (home page + Radios & Networks form share
+  /// this): a FETCH config every call, SENSOR BUS once. A second
+  /// call is a second ball — the LR20 branch's tested semantics
+  /// (lr20_fetch_wiring_test: adding FETCH twice gives fetch 2,
+  /// sensor 1); the bus is shared and must never clone. Returns
+  /// what was added so callers can say so. Never re-enables an
+  /// operator's explicit off: a disabled SENSOR BUS stays disabled.
+  Future<({bool fetchAdded, bool sensorAdded})> addFetchBall() async {
+    await addRadio(RadioConfig(
+      driverId: 'fetch',
+      address: '',
+      label: 'FETCH BALL',
+      pollInterval: settings.pollInterval,
+    ));
+    var sensorAdded = false;
+    if (!radioConfigs.any((c) => c.driverId == 'sensor')) {
+      await addRadio(RadioConfig(
+        driverId: 'sensor',
+        address: '',
+        label: 'SENSOR BUS',
+        pollInterval: settings.pollInterval,
+      ));
+      sensorAdded = true;
+    }
+    return (fetchAdded: true, sensorAdded: sensorAdded);
+  }
+
+  /// One-tap LAN scan from the home page. Same scan the Radios &
+  /// Networks screen runs ([scan]); hits land in the home list as
+  /// NEEDS A TAP rows — a scan hit is a candidate, never auto-added.
+  /// Never runs on launch.
+  Future<void> scanNetworkForHome() async {
+    if (homeScanning) return;
+    homeScanning = true;
+    homeScanError = null;
+    notifyListeners();
+    try {
+      final found = await scan();
+      for (final r in found) {
+        homeDiscovery.noteScanResult(
+          familyId: r.driverId,
+          address: r.ip,
+          label: r.label,
+        );
+      }
+      if (found.isEmpty) {
+        homeScanError = 'No radios found on ${settings.subnet}.';
+      }
+    } catch (e) {
+      homeScanError = 'Scan failed: $e';
+    } finally {
+      homeScanning = false;
+      notifyListeners();
+    }
+  }
+
+  /// One-tap Bluetooth scan from the home page. Results land in
+  /// [homeBleDevices] as SEEN rows; Bluetooth is scan-only, never
+  /// paired, never connected. Fails soft (Bluetooth off/absent).
+  Future<void> scanBle() async {
+    notifyListeners();
+    try {
+      await wifi.ble.scan(simulate: settings.simulatedMode);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  /// One-tap Tailscale check from the home page. The probe is
+  /// on-demand (mirroring the Tunnels & Feeds detail screen);
+  /// a probe failure leaves the previous state alone.
+  Future<void> checkTailscale() async {
+    try {
+      final up = await tailscaleTunnelUp();
+      tailscaleTunnelDetected = up;
+      tailscaleDetectedAddress =
+          up == true ? await tailscaleLocalAddress() : null;
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  /// Re-check every tunnel/transport now (home page action).
+  Future<void> checkTunnels() async {
+    await checkTailscale();
+    await evaluateZerotierPath();
+    await evaluateWireguardPath();
+    await evaluateCloudflarePath();
+  }
+
+  /// Run one home row's tap action. The home page never sends the
+  /// operator to Settings for gear that is already known.
+  Future<void> handleHomeTap(HomeDevice d) async {
+    switch (d.tapAction) {
+      case HomeTapAction.none:
+        return;
+      case HomeTapAction.addFetchBall:
+        await addFetchBall();
+      case HomeTapAction.scanNetwork:
+        await scanNetworkForHome();
+      case HomeTapAction.scanBle:
+        await scanBle();
+      case HomeTapAction.startWifiSensing:
+        toggleWifiVision(true);
+      case HomeTapAction.checkTailscale:
+        await checkTailscale();
+      case HomeTapAction.addRadio:
+        if (d.familyId == 'fetch') {
+          await addFetchBall();
+          return;
+        }
+        await addRadio(RadioConfig(
+          driverId: d.familyId,
+          address: d.address,
+          pollInterval: settings.pollInterval,
+        ));
+      case HomeTapAction.enableRadio:
+        final i = d.configIndex;
+        if (i != null) await setRadioEnabled(i, true);
+      case HomeTapAction.enableAryaos:
+        await setAryaosEnabled(true);
+      case HomeTapAction.enableSparrow:
+        await setSparrowEnabled(true);
+      case HomeTapAction.enableAirspace:
+        await setAirspaceEnabled(true);
+      case HomeTapAction.enableRemoteIdSentinel:
+        await setRemoteIdSentinelEnabled(true);
+      case HomeTapAction.enableAdos:
+        await setAdosEnabled(true);
+      case HomeTapAction.enableMayara:
+        await setMayaraEnabled(true);
+    }
   }
 
   /// Dashboard radios card: TAK/CoT emit link state. Multicast is
@@ -5054,6 +7419,7 @@ class AppState extends ChangeNotifier {
     radioConfigs.removeAt(i);
     await _saveRadios();
     if (polling && !settings.simulatedMode) start();
+    _syncHomeConfigs();
     notifyListeners();
   }
 
@@ -5062,10 +7428,24 @@ class AppState extends ChangeNotifier {
     radioConfigs[i].enabled = on;
     await _saveRadios();
     if (polling && !settings.simulatedMode) start();
+    _syncHomeConfigs();
     notifyListeners();
   }
   Future<List<DiscoveredRadio>> scan() =>
       RadioDiscovery.scanSubnet(settings.subnet);
+
+  /// Persist a new discovery subnet without restarting polling (the
+  /// Radios & Networks screen owns this field now that the Radios
+  /// section moved out of Settings). Callers persist only after a
+  /// scan proves the CIDR parses — a bad subnet never lands here.
+  /// Defense in depth: an unparseable CIDR is ignored here too, so
+  /// the stored subnet can never become unscannable.
+  Future<void> setDiscoverySubnet(String cidr) async {
+    if (!RadioDiscovery.isValidCidr(cidr)) return;
+    settings.subnet = cidr;
+    await _saveSettings();
+    notifyListeners();
+  }
 
   // ---- Node layout & defended point (persisted) ----
 
@@ -5427,7 +7807,13 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    // Idempotent: widget tests dispose at the end of the test body
+    // (the binding's timer check runs before tearDowns), with the
+    // tearDown dispose as backup — a second call must be a no-op,
+    // not a double-dispose of the owned coordinators.
+    if (_disposed) return;
     _disposed = true;
+    _notifyTrailScheduled = false;
     _watchdog?.cancel();
     _watchdog = null;
     // v0.28.0 live GPS: cancel the pose-provider subscriptions and
@@ -5436,9 +7822,7 @@ class AppState extends ChangeNotifier {
     unawaited(_liveGpsStateSub?.cancel());
     unawaited(_operatorPose.disposeLive());
     // v0.28.0 tile packs: close any open pack databases.
-    tilePacks.dispose();
     // v0.29.3 web tiles: drop the loader's listeners.
-    webTiles.dispose();
     // Review fix: these periodic timers were never cancelled on
     // dispose and kept firing (phone-fix refresh, heartbeat, and the
     // Remote ID Wi-Fi poll) against a disposed AppState.
@@ -5453,12 +7837,18 @@ class AppState extends ChangeNotifier {
     remoteId.dispose();
     unawaited(_voiceService?.dispose());
     _voiceService = null;
-    _autoConnect?.stop();
-    _autoConnect = null;
+    _usbPlugInWatcher?.stop();
+    if (_pluginHubAcquired) UniversalCameraHub.release();
+    homeDiscovery.dispose();
     _zmeta?.close();
     _zmeta = null;
     _cotPublisher?.dispose();
     _cotPublisher = null;
+    cooperativeFeed.dispose();
+    _adosFeed?.stop();
+    _adosFeed = null;
+    _mayaraFeed?.stop();
+    _mayaraFeed = null;
     unawaited(_cotListener?.stop());
     _cotListener = null;
     unawaited(_fleetService?.stop());
@@ -5491,6 +7881,81 @@ class _ZmetaRf {
   final double bwHz;
   final double? doaDeg;
   final double? energyDbfs;
+}
+
+/// VOXL node status, derived from live data only (never a
+/// placeholder) — same rule as every Sensors grid card.
+enum VoxlNodeStatus {
+  /// DETECT / POSE / STATUS / announce within 30 s.
+  connected,
+
+  /// Announced, but nothing fresh in 30 s.
+  standby,
+
+  /// Never announced.
+  off,
+}
+
+/// Live state for one VOXL node (voxl_integration_spec.md §7.5):
+/// last announce + latest pose + latest status + last DETECT time +
+/// detection count. POSE updates the node's field position for
+/// corroboration geometry (see AppState `_voxlDetectGeometry`).
+class VoxlNodeState {
+  VoxlNodeState({required this.sensorId});
+
+  final String sensorId;
+
+  /// Last registration announce from the bridge, if any.
+  VoxlAnnounceObservation? lastAnnounce;
+
+  /// Latest VIO pose (any state — usability is checked by the
+  /// consumer via [usablePoseAt]).
+  VoxlPoseObservation? latestPose;
+
+  /// Latest bridge status heartbeat, if any.
+  VoxlStatusObservation? latestStatus;
+
+  /// Timestamp of the most recent DETECT from this node, if any.
+  DateTime? lastDetectAt;
+
+  /// Total DETECTs received from this node this session.
+  int detectionCount = 0;
+
+  /// Most recent activity of any kind (announce / pose / status /
+  /// DETECT), or null when the node has never been heard from.
+  DateTime? get lastSeenAt {
+    DateTime? best;
+    for (final t in [
+      lastAnnounce?.timestamp,
+      latestPose?.timestamp,
+      latestStatus?.timestamp,
+      lastDetectAt,
+    ]) {
+      if (t == null) continue;
+      if (best == null || t.isAfter(best)) best = t;
+    }
+    return best;
+  }
+
+  /// Status at [now]: Connected when anything arrived within 30 s,
+  /// Standby when announced but stale, Off when never announced.
+  VoxlNodeStatus statusAt(DateTime now) {
+    final last = lastSeenAt;
+    if (last == null) return VoxlNodeStatus.off;
+    if (now.difference(last) <= const Duration(seconds: 30)) {
+      return VoxlNodeStatus.connected;
+    }
+    return VoxlNodeStatus.standby;
+  }
+
+  /// Latest pose usable for corroboration geometry at [now]:
+  /// state OK, quality ≥ 0.5, and fresher than the 30 s horizon.
+  /// Anything else returns null — silence is the safe default.
+  VoxlPoseObservation? usablePoseAt(DateTime now) {
+    final p = latestPose;
+    if (p == null || !p.isUsable || p.isStaleAt(now)) return null;
+    return p;
+  }
 }
 
 class _DriverPoller {

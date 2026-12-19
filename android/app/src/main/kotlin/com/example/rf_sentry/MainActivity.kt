@@ -44,6 +44,7 @@ class MainActivity : FlutterActivity() {
         private const val MCAST_METHOD = "outride/multicast_lock"
         private const val WIFI_METHOD = "outride/wifi_sense"
         private const val FLEET_METHOD = "outride/fleet_service"
+        private const val EUD_METHOD = "outride/eud_camera"
         private const val WIFI_PERM_REQUEST = 9917
     }
 
@@ -160,6 +161,70 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        // EUD camera sensor (Dec 15 2026, experimental):
+        // explicit operator enable only — Dart requests CAMERA
+        // permission first, then startForegroundService from
+        // this foreground activity (the only legal start path
+        // for a camera FGS on Android 14+). Status reads the
+        // service's own statics; Dart never claims running.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, EUD_METHOD)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start" -> {
+                        val heading = call.argument<Double>("headingDeg")
+                        val hubIp = call.argument<String>("hubIp")
+                        result.success(startEudService(heading, hubIp))
+                    }
+                    "stop" -> result.success(stopEudService())
+                    "setZoom" -> {
+                        val ratio = (call.argument<Any>("zoomRatio") as? Number)?.toDouble()
+                        val auto = call.argument<Boolean>("autoZoom")
+                        result.success(try {
+                            startService(
+                                EudCameraService.zoomIntent(this, ratio, auto))
+                            true
+                        } catch (_: Exception) { false })
+                    }
+                    "status" -> result.success(
+                        mapOf(
+                            "running" to EudCameraService.running,
+                            "streamUrl" to EudCameraService.streamUrl,
+                            "batteryPct" to
+                                EudCameraService.batteryPct.takeIf { it >= 0 },
+                            "thermal" to EudCameraService.thermal,
+                            "zoomRatio" to EudCameraService.zoomRatio,
+                            "minZoomRatio" to EudCameraService.minZoomRatio,
+                            "maxZoomRatio" to EudCameraService.maxZoomRatio,
+                            "autoZoom" to EudCameraService.autoZoom,
+                            "lensInfo" to EudCameraService.lensInfo,
+                        )
+                    )
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun startEudService(heading: Double?, hubIp: String?): Boolean {
+        return try {
+            val intent = EudCameraService.startIntent(this, heading, hubIp)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun stopEudService(): Boolean {
+        return try {
+            startService(EudCameraService.stopIntent(this))
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun startFleetService(members: Int): Boolean {

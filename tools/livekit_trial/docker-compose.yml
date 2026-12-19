@@ -1,0 +1,14 @@
+# EXPERIMENTAL LiveKit trial — self-hosted LAN only, no cloud.
+services:
+  livekit:
+    image: livekit/livekit-server:v1.14.0
+    command: --config /etc/livekit.yaml --bind 0.0.0.0
+    restart: "no"
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    ports:
+      - "7880:7880"        # signaling/API (LAN only; firewall WAN)
+      - "7881:7881"        # RTC TCP fallback
+      - "7882:7882/udp"    # RTC UDP (single port mux)
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro

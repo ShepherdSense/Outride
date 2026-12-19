@@ -23,7 +23,7 @@ import 'package:outride/screens/wifi_vision.dart';
 import 'package:outride/services/airframe_identity.dart';
 import 'package:outride/services/device_signatures.dart';
 import 'package:outride/services/hunt_tracker.dart';
-import 'package:outride/services/offline_map_source.dart';
+import 'package:outride/services/geo_projection.dart';
 import 'package:outride/services/phone_tier.dart';
 import 'package:outride/services/remote_id.dart';
 import 'package:outride/services/remote_id_service.dart';
@@ -290,63 +290,6 @@ void main() {
     });
   });
 
-  group('fix 9: tile cache', () {
-    test('tile requests carry an identifying User-Agent', () async {
-      String? seenUa;
-      final client = MockClient((request) async {
-        seenUa = request.headers['User-Agent'];
-        return http.Response.bytes(<int>[1, 2, 3], 200);
-      });
-      final temp = Directory.systemTemp.createTempSync('outride_ua_');
-      addTearDown(() {
-        if (temp.existsSync()) temp.deleteSync(recursive: true);
-      });
-      final cache = TileCache(client: client, cacheDir: temp);
-      await cache.fetch(kOsmStandard, const TileCoord(5, 1, 1));
-      expect(seenUa, isNotNull);
-      expect(seenUa, contains('Outride'));
-    });
-
-    test('corrupt manifest reset deletes orphaned tile files', () async {
-      final temp = Directory.systemTemp.createTempSync('outride_orph_');
-      addTearDown(() {
-        if (temp.existsSync()) temp.deleteSync(recursive: true);
-      });
-      final dir = Directory('${temp.path}/offline_tiles')
-        ..createSync(recursive: true);
-      File('${dir.path}/_manifest.json').writeAsStringSync('not json {{{');
-      File('${dir.path}/osm_standard_5_1_1.bin')
-          .writeAsBytesSync(<int>[1, 2, 3]);
-      File('${dir.path}/osm_standard_5_1_2.bin')
-          .writeAsBytesSync(<int>[4, 5, 6]);
-      final cache = TileCache(
-        client: MockClient((_) async => throw http.ClientException('off')),
-        cacheDir: temp,
-      );
-      await cache.ensureInitialized();
-      expect(cache.cachedTiles, 0);
-      final remaining = dir
-          .listSync()
-          .whereType<File>()
-          .where((f) => f.path.endsWith('.bin'))
-          .toList();
-      expect(remaining, isEmpty);
-    });
-
-    test('tileDestRect preserves aspect and centers', () {
-      // 256x256 tile in a wide 400x200 placement: fitted height
-      // 200, width 200, centered horizontally.
-      final dest = tileDestRect(
-        const Rect.fromLTWH(0, 0, 400, 200),
-        const Size(256, 256),
-      );
-      expect(dest.width, closeTo(200.0, 1e-9));
-      expect(dest.height, closeTo(200.0, 1e-9));
-      expect(dest.left, closeTo(100.0, 1e-9));
-      expect(dest.top, closeTo(0.0, 1e-9));
-    });
-  });
-
   group('fix 10: step-source disposal ownership', () {
     test('HuntTracker.dispose does not dispose the step source', () async {
       final source = _RecordingStepSource();
@@ -391,29 +334,9 @@ void main() {
   });
 
   group('fix 13: tile-math edges', () {
-    test('latLonToTile clamps negative and huge zooms', () {
-      final neg = latLonToTile(0, 0, -3);
-      expect(neg.z, 0);
-      expect(neg.isValid, isTrue);
-      final huge = latLonToTile(0, 0, 100);
-      expect(huge.z, 22);
-      expect(huge.isValid, isTrue);
-    });
-
-    test('tilesForBounds handles antimeridian-crossing boxes', () {
-      final tiles = tilesForBounds(10, -10, 170, -170, 2);
-      expect(tiles, isNotEmpty);
-      // Both sides of the antimeridian appear: x=3 (170..180) and
-      // x=0 (-180..-170) at zoom 2.
-      final xs = tiles.map((t) => t.x).toSet();
-      expect(xs, contains(3));
-      expect(xs, contains(0));
-      expect(tiles.toSet().length, tiles.length); // no duplicates
-      for (final t in tiles) {
-        expect(t.isValid, isTrue);
-      }
-      // Inverted north/south is still empty.
-      expect(tilesForBounds(-10, 10, -10, 10, 1), isEmpty);
+    test('latLonToTile clamps zooms', () {
+      expect(latLonToTile(0, 0, -3).z, 0);
+      expect(latLonToTile(0, 0, 100).z, 22);
     });
   });
 

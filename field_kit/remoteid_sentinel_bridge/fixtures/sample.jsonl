@@ -1,0 +1,2 @@
+{"identity": "1581F5FHJ229R00N3K7P", "lat": 35.1, "lon": -79.0, "alt_m": 80, "speed_mps": 9, "heading_deg": 270, "rssi_dbm": -71, "protocol": "astm_ble", "trust": "plausible"}
+{"identity": "FAKEFLOOD0000001", "lat": 35.2, "lon": -79.1, "trust": "suspicious"}

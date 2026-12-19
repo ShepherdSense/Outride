@@ -261,8 +261,8 @@ void main() {
       expect(e2!.micRms, isNull);
     });
 
-    test('micRmsVsTrip scales against the 150k trip line', () {
-      final e = FetchEvent.tryParseJson(_event(micRms: 75000.0));
+    test('micRmsVsTrip scales against the 60k trip line', () {
+      final e = FetchEvent.tryParseJson(_event(micRms: 30000.0));
       expect(e!.micRmsVsTrip, closeTo(0.5, 0.001));
       final over = FetchEvent.tryParseJson(_event(micRms: 900000.0));
       expect(over!.micRmsVsTrip, 4.0); // clamped
@@ -332,6 +332,207 @@ void main() {
           isNull);
       expect(FetchGpsStatus.tryParseLine('garbage'), isNull);
       expect(FetchGpsStatus.tryParseJson({'gps': 'other'}), isNull);
+    });
+  });
+
+  group('FetchEvent.tryParseBinaryJson (LR20 bridge)', () {
+    Map<String, dynamic> binary({
+      bool triggered = true,
+      bool accelTrip = false,
+      bool micTrip = false,
+      bool mmwaveTrip = true,
+      bool bleTrip = false,
+      bool wifiTrip = false,
+      bool includeTriggered = true,
+      bool includePosition = false,
+      bool bfiTripOnly = false,
+    }) {
+      // Bridge time must be near receive time: the parser only
+      // honors `t` inside the 10 min prune window, so a fixed old
+      // timestamp would fall back to receive time.
+      final nowUnix = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final m = <String, dynamic>{
+        'type': 'sensor_obs',
+        'obs': 'BINARY',
+        'sensor': 'lr20:fetch-ball',
+        'zone': 'fetch-ball',
+        'zone_label': 'fetch-ball mmwave',
+        't': nowUnix,
+        'mag_g': 1.02,
+        'mic_rms': 31772.0,
+        'ble_nearby': 15,
+        'wifi_beacons': 3,
+        'sats': 7,
+        'lora': 'LR20',
+        'accel_trip': accelTrip,
+        'mic_trip': micTrip,
+        'mmwave_trip': mmwaveTrip,
+        'ble_trip': bleTrip,
+        'wifi_trip': wifiTrip,
+        'bfi_trip': false,
+        'bfi_armed': false,
+        'bfi_rate_hz': 0.0,
+        'source': 'lr20-fetch',
+        'trust': 'untrusted',
+      };
+      if (includeTriggered) m['triggered'] = triggered;
+      if (bfiTripOnly) {
+        m['triggered'] = true;
+        m['mmwave_trip'] = false;
+        m['bfi_trip'] = true;
+      }
+      if (includePosition) {
+        m['lat'] = 35.123456;
+        m['lon'] = -79.012345;
+      }
+      return m;
+    }
+
+    test('fixed BINARY parses, marked UNTRUSTED, bridge time honored',
+        () {
+      final e = FetchEvent.tryParseBinaryJson(binary(includePosition: true));
+      expect(e, isNotNull);
+      expect(e!.mmwaveTrip, isTrue);
+      expect(e.anyTrip, isTrue);
+      expect(e.gpsFix, isTrue);
+      expect(e.lat, closeTo(35.123456, 1e-6));
+      expect(e.lon, closeTo(-79.012345, 1e-6));
+      expect(e.sats, 7);
+      expect(e.bleNearby, 15);
+      expect(e.wifiBeacons, 3);
+      expect(e.untrusted, isTrue);
+      expect(e.source, 'lr20-fetch');
+      // Bridge time honored when it is near receive time.
+      expect(
+          e.receivedAt.millisecondsSinceEpoch,
+          closeTo(DateTime.now().millisecondsSinceEpoch, 60 * 1000));
+    });
+
+    test('honored bridge `t` is local time, not UTC (EST was 5 h off)',
+        () {
+      final m = binary(includePosition: true);
+      final e = FetchEvent.tryParseBinaryJson(m);
+      expect(e, isNotNull);
+      // The instant is the bridge time, but the value must be local:
+      // the Fetch screen renders receivedAt.hour directly.
+      final bt = DateTime.fromMillisecondsSinceEpoch(
+          (m['t'] as int) * 1000,
+          isUtc: true);
+      expect(e!.receivedAt.isUtc, isFalse);
+      expect(e.receivedAt.hour, bt.toLocal().hour);
+      expect(e.receivedAt.millisecondsSinceEpoch,
+          bt.millisecondsSinceEpoch);
+    });
+
+    test('a stale bridge `t` falls back to receive time, keeps the event',
+        () {
+      final m = binary()..['t'] = 1796000000; // Nov 30, 2026: stale
+      final before = DateTime.now();
+      final e = FetchEvent.tryParseBinaryJson(m);
+      expect(e, isNotNull);
+      expect(e!.mmwaveTrip, isTrue);
+      expect(e.receivedAt.isAfter(before.subtract(
+          const Duration(seconds: 5))), isTrue);
+      expect(e.receivedAt.isBefore(
+          DateTime.now().add(const Duration(seconds: 5))), isTrue);
+    });
+
+    test('no-fix BINARY carries no position, never zero-filled', () {
+      final e = FetchEvent.tryParseBinaryJson(binary());
+      expect(e, isNotNull);
+      expect(e!.gpsFix, isFalse);
+      expect(e.lat, isNull);
+      expect(e.lon, isNull);
+    });
+
+    test('each trip bool lands on its own sensor', () {
+      final trips = {
+        'accel_trip': FetchTripSensor.accel,
+        'mic_trip': FetchTripSensor.mic,
+        'mmwave_trip': FetchTripSensor.mmwave,
+        'ble_trip': FetchTripSensor.ble,
+        'wifi_trip': FetchTripSensor.wifi,
+      };
+      for (final entry in trips.entries) {
+        final m = binary(mmwaveTrip: false);
+        m[entry.key] = true;
+        final e = FetchEvent.tryParseBinaryJson(m);
+        expect(e, isNotNull, reason: entry.key);
+        expect(e!.trippedSensors, [entry.value], reason: entry.key);
+      }
+    });
+
+    test('BFI-only trip parses as no-trip — BFI is dead', () {
+      final e = FetchEvent.tryParseBinaryJson(binary(bfiTripOnly: true));
+      expect(e, isNotNull);
+      expect(e!.anyTrip, isFalse);
+      expect(e.trippedSensors, isEmpty);
+      expect(e.untrusted, isTrue);
+    });
+
+    test('missing triggered is derived from the trip bools', () {
+      final e = FetchEvent.tryParseBinaryJson(
+          binary(includeTriggered: false, mmwaveTrip: true));
+      expect(e, isNotNull);
+      expect(e!.mmwaveTrip, isTrue);
+      final quiet = FetchEvent.tryParseBinaryJson(
+          binary(includeTriggered: false, mmwaveTrip: false));
+      expect(quiet, isNotNull);
+      expect(quiet!.anyTrip, isFalse);
+    });
+
+    test('other sensors, other verbs, and FUSED JSON are not BINARY', () {
+      final other = binary()..['sensor'] = 'pir1';
+      expect(FetchEvent.tryParseBinaryJson(other), isNull);
+      final range = binary()
+        ..['obs'] = 'RANGE'
+        ..['dist_m'] = 12.4;
+      expect(FetchEvent.tryParseBinaryJson(range), isNull);
+      expect(FetchEvent.tryParseBinaryJson(_event()), isNull);
+    });
+
+    test('malformed BINARY returns null, never throws', () {
+      // `triggered` present but garbage.
+      final badTriggered = binary()..['triggered'] = ['yes'];
+      expect(FetchEvent.tryParseBinaryJson(badTriggered), isNull);
+      // Partial position: lat without lon.
+      final partial = binary(includePosition: true)..remove('lon');
+      expect(FetchEvent.tryParseBinaryJson(partial), isNull);
+      // Non-numeric coordinate.
+      final badCoord = binary(includePosition: true)..['lat'] = 'north';
+      expect(FetchEvent.tryParseBinaryJson(badCoord), isNull);
+      // Out-of-range coordinate.
+      final oor = binary(includePosition: true)..['lat'] = 91.0;
+      expect(FetchEvent.tryParseBinaryJson(oor), isNull);
+    });
+
+    test('(0,0) drops the fix claim, keeps the event', () {
+      final m = binary(includePosition: true)
+        ..['lat'] = 0.0
+        ..['lon'] = 0.0;
+      final e = FetchEvent.tryParseBinaryJson(m);
+      expect(e, isNotNull);
+      expect(e!.gpsFix, isFalse);
+      expect(e.lat, isNull);
+      expect(e.lon, isNull);
+      expect(e.mmwaveTrip, isTrue);
+    });
+
+    test('zone_label is ignored, not parsed as a field', () {
+      final m = binary()
+        ..['zone_label'] = 'fetch-ball mmwave+ble+wifi';
+      final e = FetchEvent.tryParseBinaryJson(m);
+      expect(e, isNotNull);
+      // The label claims three trips; the bools say one. Bools win.
+      expect(e!.trippedSensors, [FetchTripSensor.mmwave]);
+    });
+
+    test('bench FUSED events stay trusted (untrusted defaults false)',
+        () {
+      final e = FetchEvent.tryParseJson(_event());
+      expect(e, isNotNull);
+      expect(e!.untrusted, isFalse);
+      expect(e.source, isNull);
     });
   });
 }

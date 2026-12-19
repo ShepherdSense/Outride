@@ -3,7 +3,7 @@
 /// EXPERIMENTAL. Shows, all live from the ball's fused events over
 /// UDP 49160 (via the Fetch driver):
 ///   - per-sensor trip indicators: accel / mic / mmWave / BLE / Wi-Fi
-///   - live gauges: mag_g (1.0 g rest baseline) and mic_rms (150000
+///   - live gauges: mag_g (1.0 g rest baseline) and mic_rms (60000
 ///     trip line)
 ///   - GPS: fix status, sats, lat/lon when fixed
 ///   - event feed, newest first (last ~100), with BLE/Wi-Fi
@@ -25,20 +25,23 @@ library;
 import 'package:flutter/material.dart';
 
 import '../models/fetch_event.dart';
+import '../models/sensor_observation.dart';
 import '../services/fetch_driver.dart';
 import '../services/node_udp_hub.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
+import '../utils/shell_layout.dart';
+import 'fetch_radar.dart';
 
 /// Display metadata per tripwire channel.
 const Map<FetchTripSensor, ({String label, String hint})> _sensorMeta = {
   FetchTripSensor.accel: (
     label: 'ACCEL',
-    hint: 'BMI160 |mag−1g| > 0.35 g',
+    hint: 'BMI160 |mag−1g| > 0.15 g',
   ),
   FetchTripSensor.mic: (
     label: 'MIC',
-    hint: 'INMP441 RMS > 150k',
+    hint: 'INMP441 RMS > 60k',
   ),
   FetchTripSensor.mmwave: (
     label: 'MMWAVE',
@@ -46,16 +49,15 @@ const Map<FetchTripSensor, ({String label, String hint})> _sensorMeta = {
   ),
   FetchTripSensor.ble: (
     label: 'BLE',
-    hint: 'New advertiser / RSSI jump > 15 dB',
+    hint: 'New advertiser / RSSI jump > 8 dB',
   ),
   FetchTripSensor.wifi: (
     label: 'WI-FI',
-    hint: 'New BSSID / RSSI jump > 15 dB',
+    hint: 'New BSSID / RSSI jump > 8 dB',
   ),
 };
 
-String _clock(DateTime t) =>
-    '${t.hour.toString().padLeft(2, '0')}:'
+String _clock(DateTime t) => '${t.hour.toString().padLeft(2, '0')}:'
     '${t.minute.toString().padLeft(2, '0')}:'
     '${t.second.toString().padLeft(2, '0')}';
 
@@ -70,10 +72,29 @@ String _age(DateTime t, DateTime now) {
 
 /// Fraction of a gauge bar a value fills (0..1), clamped. Testable
 /// in isolation: the mag_g rest marker (1.0 g / 2.0 max) and the mic
-/// trip line (150k / 300k max) must both sit at exactly 0.5.
+/// trip line (60k / 120k max) must both sit at exactly 0.5.
 @visibleForTesting
 double fetchGaugeFraction(double? value, double max) =>
     value == null ? 0.0 : (value / max).clamp(0.0, 1.0);
+
+/// Fresh camera object-class corroboration for the Fetch
+/// radar: detect/motion observations <=20 s old, person class
+/// withheld (object class only, never identity).
+List<String> _cameraCorroboration(AppState state, DateTime now) {
+  final labels = <String>{};
+  for (final o in state.sensorObservations) {
+    if (now.difference(o.timestamp) > const Duration(seconds: 20)) continue;
+    if (o.type == SensorObsType.detect) {
+      final label = o.detectLabel?.trim().toLowerCase();
+      if (label != null && label.isNotEmpty && label != 'person') {
+        labels.add(label);
+      }
+    } else if (o.type == SensorObsType.motion) {
+      labels.add('camera motion');
+    }
+  }
+  return labels.take(4).toList();
+}
 
 class FetchScreen extends StatelessWidget {
   const FetchScreen({super.key, required this.state});
@@ -85,9 +106,53 @@ class FetchScreen extends StatelessWidget {
     return ListenableBuilder(
       listenable: state,
       builder: (context, _) {
-        final driver =
-            state.hasFetchDriver ? state.fetchDriver : null;
+        final driver = state.hasFetchDriver ? state.fetchDriver : null;
         final now = DateTime.now();
+        // Windows hub wide: radar + status left, detail panels
+        // right (multi-panel). Android EUD / narrow: one column.
+        if (driver != null &&
+            outrideWidePanels(width: MediaQuery.sizeOf(context).width)) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                flex: 5,
+                child: ListView(
+                  padding: const EdgeInsets.all(12),
+                  children: [
+                    _header(),
+                    const SizedBox(height: 12),
+                    _statusCard(state, driver, now),
+                    const SizedBox(height: 12),
+                    FetchRadarCard(
+                        driver: driver,
+                        now: now,
+                        cameraCorroboration: _cameraCorroboration(state, now)),
+                  ],
+                ),
+              ),
+              Expanded(
+                flex: 6,
+                child: ListView(
+                  padding: const EdgeInsets.all(12),
+                  children: [
+                    _voiceCard(state, now),
+                    const SizedBox(height: 12),
+                    _tripGrid(driver, now),
+                    const SizedBox(height: 12),
+                    _gaugesCard(driver),
+                    const SizedBox(height: 12),
+                    _gpsCard(driver, now),
+                    const SizedBox(height: 12),
+                    _feedCard(driver, now),
+                    const SizedBox(height: 12),
+                    const _ScopeNote(),
+                  ],
+                ),
+              ),
+            ],
+          );
+        }
         return ListView(
           padding: const EdgeInsets.all(12),
           children: [
@@ -96,7 +161,12 @@ class FetchScreen extends StatelessWidget {
             if (driver == null) ...[
               _setupHint(),
             ] else ...[
-              _statusCard(driver, now),
+              _statusCard(state, driver, now),
+              const SizedBox(height: 12),
+              FetchRadarCard(
+                  driver: driver,
+                  now: now,
+                  cameraCorroboration: _cameraCorroboration(state, now)),
               const SizedBox(height: 12),
               _voiceCard(state, now),
               const SizedBox(height: 12),
@@ -128,15 +198,15 @@ class FetchScreen extends StatelessWidget {
             spacing: 10,
             runSpacing: 6,
             children: [
-              Text('THE FETCH', style: TextStyle(
-                fontFamily: OutrideType.mono,
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 3,
-                color: OutrideColors.onDark,
-              )),
-              OutrideChip(
-                  label: 'EXPERIMENTAL', color: OutrideColors.purple),
+              Text('THE FETCH',
+                  style: TextStyle(
+                    fontFamily: OutrideType.mono,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 3,
+                    color: OutrideColors.onDark,
+                  )),
+              OutrideChip(label: 'EXPERIMENTAL', color: OutrideColors.purple),
             ],
           ),
           SizedBox(height: 6),
@@ -159,23 +229,29 @@ class FetchScreen extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('NO FETCH DRIVER', style: TextStyle(
-            fontFamily: OutrideType.mono,
-            fontSize: 13,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 2,
-            color: OutrideColors.amber,
-          )),
+          Text('NO FETCH DRIVER',
+              style: TextStyle(
+                fontFamily: OutrideType.mono,
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 2,
+                color: OutrideColors.amber,
+              )),
           SizedBox(height: 8),
           Text(
             'The ball is not connected. Add the driver, then feed it:\n\n'
             '1. Settings → Radios → add FETCH (throwable sensor ball), '
             'then press Start — the driver only listens while polling '
-            'is running.\n'
-            '2. Bench (no LoRa yet): run tools/fetch_serial_bridge '
-            'to forward the ball\'s serial JSON to UDP 49160.\n'
-            '3. Later: the LoRa link carries the same JSON — no app '
-            'change needed.',
+            'is running. No address needed.\n'
+            '2. Adding FETCH also adds SENSOR BUS. Keep it enabled: '
+            'corroboration (up to +0.10, upgrade-only) rides the '
+            'sensor bus, not the Fetch driver.\n'
+            '3. LoRa link (landed): on the PC, run the LR20 bridge — '
+            'python lr20_bridge.py --port COM3 — it forwards the '
+            'ball\'s reports to UDP 49160. Events arrive marked '
+            'UNTRUSTED (raw unauthenticated LoRa, no encryption).\n'
+            '4. Bench alternative: tools/fetch_serial_bridge forwards '
+            'the ball\'s serial JSON to UDP 49160 instead.',
             style: TextStyle(
               fontFamily: OutrideType.mono,
               fontSize: 12,
@@ -188,10 +264,12 @@ class FetchScreen extends StatelessWidget {
     );
   }
 
-  Widget _statusCard(FetchDriver driver, DateTime now) {
+  Widget _statusCard(AppState state, FetchDriver driver, DateTime now) {
     final latest = driver.latest;
     final bound = NodeUdpHub.isBound;
     final err = NodeUdpHub.lastError;
+    final untrusted = driver.hasUntrustedEvents;
+    final busOk = state.hasSensorBusDriver || state.hasSensorBusConfig;
     return OutridePanel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -209,7 +287,8 @@ class FetchScreen extends StatelessWidget {
                 child: Text(
                   bound
                       ? 'Shared node socket — the ball talks, Outride listens.'
-                      : (err ?? 'Socket not bound — check the driver is polling.'),
+                      : (err ??
+                          'Socket not bound — check the driver is polling.'),
                   style: const TextStyle(
                     fontFamily: OutrideType.mono,
                     fontSize: 12,
@@ -219,11 +298,45 @@ class FetchScreen extends StatelessWidget {
               ),
             ],
           ),
+          if (untrusted) ...[
+            const SizedBox(height: 8),
+            const Row(
+              children: [
+                OutrideChip(label: 'UNTRUSTED', color: OutrideColors.amber),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'LR20 LoRa link — unauthenticated raw LoRa, no '
+                    'encryption. Corroboration only, never detection '
+                    'authority.',
+                    style: TextStyle(
+                      fontFamily: OutrideType.mono,
+                      fontSize: 12,
+                      color: OutrideColors.muted,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 8),
           _kv('Events ingested', '${driver.ingestedCount}'),
+          _kv('LR20 events', '${driver.lr20IngestedCount}'),
           _kv('Malformed skipped', '${driver.malformedCount}'),
-          _kv('Last event',
-              latest == null ? '— none yet' : '${_clock(latest.receivedAt)} (${_age(latest.receivedAt, now)})'),
+          _kv(
+              'SENSOR BUS',
+              busOk
+                  ? 'present — corroboration can flow'
+                  : state.hasSensorBusConfigured
+                      // Configured but disabled: distinct from missing —
+                      // the operator turned it off, it is not absent.
+                      ? 'disabled — enable SENSOR BUS or Fetch trips cannot corroborate'
+                      : 'MISSING — add SENSOR BUS or Fetch trips cannot corroborate'),
+          _kv(
+              'Last event',
+              latest == null
+                  ? '— none yet'
+                  : '${_clock(latest.receivedAt)} (${_age(latest.receivedAt, now)})'),
         ],
       ),
     );
@@ -236,15 +349,13 @@ class FetchScreen extends StatelessWidget {
   /// without turning the feature off in Settings.
   Widget _voiceCard(AppState state, DateTime now) {
     final tp = state.throwPoint;
-    final tpLabel = tp == null
-        ? 'No throw point'
-        : 'Throw point set ${_age(tp.at, now)}';
+    final tpLabel =
+        tp == null ? 'No throw point' : 'Throw point set ${_age(tp.at, now)}';
     return OutridePanel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('VOICE ALERTS — EXPERIMENTAL',
-              style: OutrideType.section(11)),
+          Text('VOICE ALERTS — EXPERIMENTAL', style: OutrideType.section(11)),
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -263,9 +374,7 @@ class FetchScreen extends StatelessWidget {
                 child: const Text('Mark throw'),
               ),
               OutlinedButton(
-                onPressed: tp == null
-                    ? null
-                    : () => state.clearThrowPoint(),
+                onPressed: tp == null ? null : () => state.clearThrowPoint(),
                 child: const Text('Clear throw point'),
               ),
             ],
@@ -336,8 +445,7 @@ class FetchScreen extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: [
-              for (final s in FetchTripSensor.values)
-                _tripChip(driver, s, now),
+              for (final s in FetchTripSensor.values) _tripChip(driver, s, now),
             ],
           ),
           const SizedBox(height: 8),
@@ -384,8 +492,7 @@ class FetchScreen extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 6),
-              Text(meta.label,
-                  style: OutrideType.chip(color)),
+              Text(meta.label, style: OutrideType.chip(color)),
               const Spacer(),
               Text(trippedNow ? 'TRIPPED' : 'QUIET',
                   style: OutrideType.chip(color)),
@@ -435,9 +542,9 @@ class FetchScreen extends StatelessWidget {
           _GaugeBar(
             label: 'MIC_RMS',
             value: latest?.micRms,
-            max: 300000,
+            max: 120000,
             threshold: FetchEvent.micTripThreshold,
-            thresholdLabel: 'trip 150k',
+            thresholdLabel: 'trip 60k',
             format: (v) => v >= 1000
                 ? '${(v / 1000).toStringAsFixed(1)}k'
                 : v.toStringAsFixed(0),
@@ -496,7 +603,8 @@ class FetchScreen extends StatelessWidget {
               gps?.lat == null ? '—' : gps!.lat!.toStringAsFixed(6)),
           _kv('Longitude',
               gps?.lon == null ? '—' : gps!.lon!.toStringAsFixed(6)),
-          _kv('Last update',
+          _kv(
+              'Last update',
               gps == null
                   ? '— none yet'
                   : '${_clock(gps.receivedAt)} (${_age(gps.receivedAt, now)})'),
@@ -519,16 +627,16 @@ class FetchScreen extends StatelessWidget {
                 child: Text('EVENT FEED — NEWEST FIRST',
                     style: OutrideType.section(11)),
               ),
-              Text('${events.length} kept',
-                  style: OutrideType.section(10)),
+              Text('${events.length} kept', style: OutrideType.section(10)),
             ],
           ),
           const SizedBox(height: 8),
           if (events.isEmpty)
             const Text(
               'Listening on UDP 49160 — no Fetch events yet. Plug the '
-              'ball in, press Start, and start the bridge, or wait for '
-              'a trip.',
+              'ball in, press Start, and start the LR20 bridge '
+              '(python lr20_bridge.py --port COM3) or the bench '
+              'bridge, or wait for a trip.',
               style: TextStyle(
                 fontFamily: OutrideType.mono,
                 fontSize: 12,
@@ -560,8 +668,7 @@ class FetchScreen extends StatelessWidget {
               Text(_clock(e.receivedAt),
                   style: OutrideType.rowValue(OutrideColors.onDark)),
               const SizedBox(width: 8),
-              Text(_age(e.receivedAt, now),
-                  style: OutrideType.rowLabel()),
+              Text(_age(e.receivedAt, now), style: OutrideType.rowLabel()),
               const Spacer(),
               if (tripped.isEmpty)
                 const Text('NO TRIP FLAGS',
@@ -582,8 +689,7 @@ class FetchScreen extends StatelessWidget {
               children: [
                 for (final s in tripped)
                   OutrideChip(
-                      label: _sensorMeta[s]!.label,
-                      color: OutrideColors.amber),
+                      label: _sensorMeta[s]!.label, color: OutrideColors.amber),
               ],
             ),
           ],
@@ -594,7 +700,8 @@ class FetchScreen extends StatelessWidget {
             children: [
               _mini('mag_g',
                   e.magG == null ? '—' : '${e.magG!.toStringAsFixed(2)} g'),
-              _mini('mic_rms',
+              _mini(
+                  'mic_rms',
                   e.micRms == null
                       ? '—'
                       : e.micRms! >= 1000
@@ -603,7 +710,8 @@ class FetchScreen extends StatelessWidget {
               _mini('BLE nearby', e.bleNearby == null ? '—' : '${e.bleNearby}'),
               _mini('Wi-Fi beacons',
                   e.wifiBeacons == null ? '—' : '${e.wifiBeacons}'),
-              _mini('GPS',
+              _mini(
+                  'GPS',
                   e.gpsFix && e.lat != null && e.lon != null
                       ? '${e.lat!.toStringAsFixed(4)}, ${e.lon!.toStringAsFixed(4)}'
                       : 'no fix'),
@@ -648,7 +756,8 @@ class FetchScreen extends StatelessWidget {
             child: Text(label, style: OutrideType.rowLabel()),
           ),
           Expanded(
-            child: Text(value, style: OutrideType.rowValue(OutrideColors.onDark)),
+            child:
+                Text(value, style: OutrideType.rowValue(OutrideColors.onDark)),
           ),
         ],
       ),

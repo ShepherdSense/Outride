@@ -1,6 +1,9 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <windows.h>
+#include <fstream>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -40,6 +43,21 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  // Clean-exit marker for the watchdog (Dart dispose/lifecycle do not
+  // fire reliably on X-button close). Silent native death never
+  // reaches here, which is exactly the distinction the watchdog needs.
+  {
+    char local_app_data[MAX_PATH];
+    if (GetEnvironmentVariableA("LOCALAPPDATA", local_app_data,
+                                MAX_PATH) > 0) {
+      std::string dir = std::string(local_app_data) + "\\Outride\\logs";
+      CreateDirectoryA((std::string(local_app_data) + "\\Outride").c_str(),
+                       nullptr);
+      CreateDirectoryA(dir.c_str(), nullptr);
+      std::ofstream marker(dir + "\\clean-exit.txt", std::ios::trunc);
+      marker << "native-close pid=" << GetCurrentProcessId() << "\n";
+    }
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

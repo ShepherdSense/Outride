@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/link_sample.dart';
+import '../services/drone_type_classifier.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
 import '../widgets/animated_value_text.dart';
@@ -94,6 +95,14 @@ class EventsListCard extends StatelessWidget {
         : aiConf == null
             ? 'AI ${e.aiLabel} EST'
             : 'AI ${e.aiLabel} ${(aiConf * 100).toStringAsFixed(0)}% EST';
+    // ML type guess (synthetic-trained estimate, never an ID) + the
+    // likely-noise flag. A flagged event still renders with its full
+    // tripwire data — the flag never drops the alert.
+    final mlType = e.droneType == null
+        ? null
+        : e.droneTypeConfidence == null
+            ? '${droneTypeDisplayLabel(e.droneType!)} EST (synthetic-trained)'
+            : formatDroneTypeGuess(e.droneType!, e.droneTypeConfidence!);
     final row = Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: InkWell(
@@ -128,6 +137,26 @@ class EventsListCard extends StatelessWidget {
                         fontSize: 11,
                         color: falseAlarm ? OutrideColors.muted : null),
                   ),
+                  if (mlType != null) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      'ML TYPE $mlType',
+                      style: OutrideType.rowLabel().copyWith(
+                          fontSize: 11,
+                          color: falseAlarm ? OutrideColors.muted : null),
+                    ),
+                  ],
+                  if (e.likelyNoise) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      'LIKELY NOISE — CHECK BEFORE ACTING',
+                      style: OutrideType.rowLabel().copyWith(
+                          fontSize: 11,
+                          color: falseAlarm
+                              ? OutrideColors.muted
+                              : OutrideColors.red),
+                    ),
+                  ],
                   const SizedBox(height: 5),
                   Row(
                     children: [
@@ -256,6 +285,8 @@ class _TriageButtonState extends State<_TriageButton>
 void openEvidenceSheet(BuildContext context, AppState state, CrossingEvent e) {
   showModalBottomSheet(
     context: context,
+    useSafeArea: true,
+    isScrollControlled: true,
     backgroundColor: OutrideColors.surface,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(16)),

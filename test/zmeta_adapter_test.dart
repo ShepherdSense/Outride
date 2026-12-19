@@ -371,5 +371,20 @@ void main() {
       expect((e['payload'] as Map)['modality'], 'EO');
       expect((e['event'] as Map)['event_subtype'], 'EO');
     });
+
+    test('untrusted MOTION is never exported (review fix) — the '
+        'adapter refuses it, and so does _emitZmetaSensorObs', () {
+      final obs = SensorObservation(
+        type: SensorObsType.motion,
+        sensorId: 'cam-1',
+        timestamp: _t0,
+        zone: '3',
+        untrusted: true,
+      );
+      expect(
+          zmetaSensorObservation(
+              platformId: 'outride-mesh-1', obs: obs),
+          isNull);
+    });
   });
 }

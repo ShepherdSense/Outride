@@ -25,6 +25,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'aryaos_cot.dart';
 import 'multicast_lock.dart';
 
 /// Ingest configuration. Listening is OFF by default — ingesting
@@ -38,6 +39,10 @@ class CotListenerConfig {
     this.windowSeconds = 60,
     this.coincidenceRadiusM = 50.0,
     this.allowedSources = const <String>[],
+    this.cooperativeEnabled = false,
+    this.sparrowEnabled = false,
+    this.sparrowUidPrefix = 'sparrow-droneid',
+    this.emitterEnabled = true,
   });
 
   /// Sender IPs accepted (empty = any). CoT multicast is unauthenticated:
@@ -54,6 +59,24 @@ class CotListenerConfig {
     ..sort();
 
   final bool enabled;
+
+  /// AryaOS cooperative-track ingest (EXPERIMENTAL): classify
+  /// ADS-B/AIS/Remote ID/DroneID CoT events into
+  /// [CooperativeTrack]s on the same socket. Off by default;
+  /// corroboration-only (see aryaos_cot.dart).
+  final bool cooperativeEnabled;
+
+  /// Sparrow DroneID cooperative ingest (EXPERIMENTAL): same
+  /// socket, uid-prefix gated, drone points corroborate only.
+  final bool sparrowEnabled;
+  final String sparrowUidPrefix;
+
+  /// Emitter + friendly-platform ingest gate. The socket may be
+  /// open for AryaOS only; in that case emitter/platform events
+  /// must NOT be collected (review B1: operator-off ingest stays
+  /// off). Defaults true for existing callers/tests; AppState
+  /// passes the operator's listen toggle explicitly.
+  final bool emitterEnabled;
   final String multicastGroup;
   final int multicastPort;
 
@@ -221,6 +244,44 @@ class PlatformObservation {
 typedef CotPlatformMatcher = bool Function(
     String callsign, String uid, String cotType);
 
+/// Cooperative-track coincidence: a fresh AryaOS cooperative
+/// broadcast within the coincidence radius of an Outride track.
+/// Upgrade-only corroboration, same contract as
+/// [EmitterCoincidence]: boost >= 0, stale = nothing, and a
+/// cooperative track with no Outride track nearby produces
+/// nothing — it never originates a track or an alert.
+class CooperativeCoincidence {
+  const CooperativeCoincidence({
+    required this.track,
+    required this.trackId,
+    required this.distanceM,
+    required this.freshness01,
+    this.boost = kCooperativeBoost,
+  });
+
+  final CooperativeTrack track;
+  final String trackId;
+  final double distanceM;
+  final double freshness01;
+  final double boost;
+}
+
+/// Extract `<remarks>text</remarks>` body, truncated. Remarks are
+/// free text from an unauthenticated feed: length-capped and
+/// control-stripped before any classification or display use.
+String? _remarksText(String xml) {
+  final open = xml.indexOf('<remarks');
+  if (open < 0) return null;
+  final gt = xml.indexOf('>', open);
+  if (gt < 0) return null;
+  final close = xml.indexOf('</remarks>', gt);
+  if (close < 0) return null;
+  var body = xml.substring(gt + 1, close);
+  body = body.replaceAll(RegExp(r'[\x00-\x1F\x7F]'), ' ').trim();
+  if (body.isEmpty) return null;
+  return body.length > 240 ? body.substring(0, 240) : body;
+}
+
 /// Hand-rolled CoT event attribute extractor. Parses `<tag attr="v"
 /// ...>` WITHOUT the xml package: finds the opening tag, then matches
 /// attr="value" pairs. Returns null when the tag or any attribute
@@ -261,6 +322,11 @@ class CotListener {
 
   /// Platform observations keyed by event uid (upsert on repeat).
   final Map<String, PlatformObservation> _platforms = {};
+
+  /// Cooperative (AryaOS) tracks keyed by dedupe key (source +
+  /// identity claim), so the same broadcast heard twice — or via
+  /// two paths — is one track. Bounded like the other maps.
+  final Map<String, CooperativeTrack> _cooperative = {};
 
   /// Largest tolerated future-dating of an event vs. local time.
   static const Duration maxClockSkew = Duration(seconds: 30);
@@ -306,7 +372,19 @@ class CotListener {
     final event = _tagAttrs(xml, 'event');
     final point = _tagAttrs(xml, 'point');
     final contact = _tagAttrs(xml, 'contact');
-    if (event == null || point == null || contact == null) return;
+    if (event == null) return;
+    // Sparrow delete: t-x-d-d naming the target uid in <link>.
+    // Delete events may carry no contact/point worth validating.
+    if (config.sparrowEnabled && event['type'] == 't-x-d-d') {
+      final link = _tagAttrs(xml, 'link');
+      final target = link?['uid'] ?? '';
+      if (target.startsWith('${config.sparrowUidPrefix}-')) {
+        _cooperative.removeWhere((_, o) =>
+            o.feed == CooperativeFeed.sparrow && o.uid == target);
+      }
+      return;
+    }
+    if (point == null || contact == null) return;
 
     final callsign = contact['callsign'] ?? '';
 
@@ -330,8 +408,14 @@ class CotListener {
     final type = event['type'] ?? '';
     final uid = event['uid'] ?? '';
 
+    final isSparrowUid = config.sparrowUidPrefix.isNotEmpty &&
+        uid.startsWith('${config.sparrowUidPrefix}-');
     // --- Emitter path (Predator corroboration contract, unchanged).
-    if (callsign.startsWith(config.emitterPrefix)) {
+    // Sparrow-prefixed events belong to the cooperative lane only:
+    // they never enter emitter/platform collections.
+    if (!isSparrowUid &&
+        config.emitterEnabled &&
+        callsign.startsWith(config.emitterPrefix)) {
       final ceRaw = double.tryParse(point['ce'] ?? '');
       // DOCUMENTED default: 25.0 m when ce is absent/unparseable (see
       // EmitterObservation docs).
@@ -359,8 +443,19 @@ class CotListener {
     // `a-f-A*` does. The domain is read off the type downstream
     // ([PlatformObservation.domain]), so ground events can never
     // be mistaken for airframes by this collection's consumers.
+    // --- Cooperative path (AryaOS EXPERIMENTAL): ADS-B / AIS /
+    // Remote ID / DroneID broadcasts republished as CoT.
+    // Corroboration-only; see aryaos_cot.dart for the contract.
+    if (config.cooperativeEnabled || config.sparrowEnabled) {
+      _handleCooperative(xml,
+          callsign: callsign, uid: uid, type: type,
+          lat: lat, lon: lon, time: time.toUtc(), point: point);
+    }
+
     final matcher = platformMatcher;
-    if (matcher != null &&
+    if (!isSparrowUid &&
+        config.emitterEnabled &&
+        matcher != null &&
         (type.startsWith('a-f-A') ||
             type.startsWith('a-f-G') ||
             matcher(callsign, uid, type))) {
@@ -368,6 +463,115 @@ class CotListener {
           callsign: callsign, uid: uid, type: type,
           lat: lat, lon: lon, time: time.toUtc());
     }
+  }
+
+  void _handleCooperative(
+    String xml, {
+    required String callsign,
+    required String uid,
+    required String type,
+    required double lat,
+    required double lon,
+    required DateTime time,
+    required Map<String, String> point,
+  }) {
+    // Never corroborate ourselves or double-count an emitter:
+    // Outride's own CoT emit (OUTRIDE- prefix, same default group)
+    // and emitter-prefix events are excluded here (review B2).
+    if (callsign.startsWith('OUTRIDE-') ||
+        uid.startsWith('OUTRIDE-') ||
+        (config.emitterPrefix.isNotEmpty &&
+            (callsign.startsWith(config.emitterPrefix) ||
+                uid.startsWith(config.emitterPrefix)))) {
+      return;
+    }
+    // Unauthenticated feed: cap + control-strip identity strings
+    // before storage/display (review S6).
+    String cap(String v) {
+      final clean =
+          v.replaceAll(RegExp(r'[\x00-\x1F\x7F]'), ' ').trim();
+      return clean.length > 64 ? clean.substring(0, 64) : clean;
+    }
+
+    final remarks = _remarksText(xml);
+    // Sparrow first: its uid prefix is positive provenance, and
+    // its disposition affiliation must not be refused/misread by
+    // the AryaOS classifier.
+    var feed = CooperativeFeed.aryaos;
+    var kind = CooperativeKind.drone;
+    String? sparrowSerial;
+    AryaSource? source;
+    if (config.sparrowEnabled) {
+      final sp = classifySparrow(
+        uid: uid,
+        callsign: callsign,
+        type: type,
+        uidPrefix: config.sparrowUidPrefix,
+        droneIdAttrs: _tagAttrs(xml, '__droneid'),
+      );
+      if (sp != null) {
+        feed = CooperativeFeed.sparrow;
+        kind = sp.kind;
+        sparrowSerial = sp.serial;
+        source = sp.source;
+      } else if (uid.startsWith('${config.sparrowUidPrefix}-')) {
+        return; // Sparrow-shaped but refused (SSID/line/ground)
+      }
+    }
+    if (source == null) {
+      if (!config.cooperativeEnabled) return;
+      source = classifyCooperative(
+          uid: uid, callsign: callsign, type: type, remarks: remarks);
+      if (source == null) return;
+    }
+    final haeRaw = double.tryParse(point['hae'] ?? '');
+    final hae = (haeRaw != null && haeRaw.isFinite && haeRaw.abs() < 100000)
+        ? haeRaw
+        : null;
+    final track = _tagAttrs(xml, 'track');
+    final courseRaw =
+        track == null ? null : double.tryParse(track['course'] ?? '');
+    final course = (courseRaw != null &&
+            courseRaw.isFinite &&
+            courseRaw >= 0 &&
+            courseRaw <= 360)
+        ? courseRaw
+        : null;
+    final speedRaw =
+        track == null ? null : double.tryParse(track['speed'] ?? '');
+    final speed =
+        (speedRaw != null && speedRaw.isFinite && speedRaw >= 0)
+            ? speedRaw
+            : null;
+    final obs = CooperativeTrack(
+      uid: cap(uid),
+      callsign: cap(callsign),
+      type: type,
+      source: source,
+      lat: lat,
+      lon: lon,
+      time: time,
+      haeM: hae,
+      courseDeg: course,
+      speedMps: speed,
+      remarks: remarks,
+      identityClaim: sparrowSerial ??
+          identityClaimFor(source, uid: uid, remarks: remarks),
+      feed: feed,
+      kind: kind,
+    );
+    final key = obs.dedupeKey;
+    final existing = _cooperative[key];
+    // Newest wins: a retransmitted/stale event never regresses a
+    // fresh track (review S7).
+    if (existing != null && !obs.time.isAfter(existing.time)) {
+      return;
+    }
+    if (existing == null &&
+        _cooperative.length >= maxObservations) {
+      return;
+    }
+    _cooperative[key] = obs;
   }
 
   void _handlePlatform(
@@ -439,6 +643,7 @@ class CotListener {
     final cutoff = now.subtract(Duration(seconds: config.windowSeconds));
     _observations.removeWhere((_, o) => o.time.isBefore(cutoff));
     _platforms.removeWhere((_, o) => o.time.isBefore(cutoff));
+    _cooperative.removeWhere((_, o) => o.time.isBefore(cutoff));
   }
 
   /// Amortized prune: datagrams can arrive at high rate and each
@@ -496,7 +701,7 @@ class CotListener {
   /// track is ever created here.
   List<EmitterCoincidence> checkCoincidence(
       List<TrackPosition> tracks, DateTime nowUtc) {
-    if (!config.enabled) return const [];
+    if (!config.enabled || !config.emitterEnabled) return const [];
     final now = nowUtc.toUtc();
     _maybePrune(now);
     final window = Duration(seconds: config.windowSeconds);
@@ -517,6 +722,95 @@ class CotListener {
             distanceM: d,
             freshness01: freshness.clamp(0.0, 1.0),
             boost: kEmitterBoost,
+          ));
+        }
+      }
+    }
+    return out;
+  }
+
+  /// Fresh cooperative (AryaOS) tracks, pruned to the window.
+  /// Empty unless cooperative ingest is enabled.
+  List<CooperativeTrack> get cooperativeTracks {
+    _maybePrune(DateTime.now().toUtc());
+    return List.unmodifiable(_cooperative.values);
+  }
+
+  /// Fresh cooperative track count, excluding future-dated
+  /// observations (they can never coincide, so counting them as
+  /// tracked would be dishonest — same rule as emitters).
+  int get cooperativeCount => cooperativeCountFor(null);
+
+  int cooperativeDroneCountFor(CooperativeFeed feed) {
+    final now = DateTime.now().toUtc();
+    _maybePrune(now);
+    var n = 0;
+    for (final o in _cooperative.values) {
+      if (o.feed != feed || o.kind != CooperativeKind.drone) continue;
+      if (!o.time.isAfter(now)) n++;
+    }
+    return n;
+  }
+
+  int cooperativeCountFor(CooperativeFeed? feed) {
+    final now = DateTime.now().toUtc();
+    _maybePrune(now);
+    var n = 0;
+    for (final o in _cooperative.values) {
+      if (feed != null && o.feed != feed) continue;
+      if (!o.time.isAfter(now)) n++;
+    }
+    return n;
+  }
+
+  /// Cooperative-broadcast coincidences for the given Outride
+  /// tracks. Same contract as [checkCoincidence]: freshness-gated,
+  /// boost >= 0 only, a broadcast with no track in radius
+  /// produces nothing, and no track is ever created here.
+  ///
+  /// [excludeDedupeKeys] drops tracks already accounted for by
+  /// another path (e.g. a Remote ID serial the direct receiver
+  /// already holds) so one broadcast never corroborates twice.
+  List<CooperativeCoincidence> checkCooperativeCoincidence(
+    List<TrackPosition> tracks,
+    DateTime nowUtc, {
+    Set<String> excludeDedupeKeys = const {},
+  }) {
+    if (!config.enabled ||
+        (!config.cooperativeEnabled && !config.sparrowEnabled)) {
+      return const [];
+    }
+    final now = nowUtc.toUtc();
+    _maybePrune(now);
+    final window = Duration(seconds: config.windowSeconds);
+    final out = <CooperativeCoincidence>[];
+    for (final obs in _cooperative.values) {
+      // A vessel cannot corroborate an air track (review S5):
+      // AIS tracks are listed, never voted.
+      if (obs.source == AryaSource.ais) continue;
+      // Operator/home/receiver points never vote.
+      if (obs.kind != CooperativeKind.drone) continue;
+      if (obs.feed == CooperativeFeed.aryaos &&
+          !config.cooperativeEnabled) {
+        continue;
+      }
+      if (obs.feed == CooperativeFeed.sparrow &&
+          !config.sparrowEnabled) {
+        continue;
+      }
+      if (excludeDedupeKeys.contains(obs.dedupeKey)) continue;
+      final age = now.difference(obs.time);
+      if (age.isNegative) continue;
+      final freshness = 1.0 - age.inMicroseconds / window.inMicroseconds;
+      if (freshness <= 0) continue;
+      for (final track in tracks) {
+        final d = haversineMeters(obs.lat, obs.lon, track.lat, track.lon);
+        if (d <= config.coincidenceRadiusM) {
+          out.add(CooperativeCoincidence(
+            track: obs,
+            trackId: track.id,
+            distanceM: d,
+            freshness01: freshness.clamp(0.0, 1.0),
           ));
         }
       }
@@ -625,5 +919,6 @@ class CotListener {
   void clear() {
     _observations.clear();
     _platforms.clear();
+    _cooperative.clear();
   }
 }

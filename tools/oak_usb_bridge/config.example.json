@@ -1,0 +1,16 @@
+{
+  "archive": null,
+  "confidence": 0.5,
+  "depth_max_mm": 12000,
+  "depth_min_mm": 700,
+  "fps": 20.0,
+  "heading": 0.0,
+  "hfov": 69.0,
+  "instance": "oak-field-1",
+  "label_map": null,
+  "model": "yolov6-nano",
+  "status_port": 49164,
+  "udp_host": "127.0.0.1",
+  "udp_port": 49160,
+  "zone": "air"
+}

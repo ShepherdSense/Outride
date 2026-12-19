@@ -50,6 +50,14 @@ windows/flutter/ephemeral/
 # Release zips built locally
 *.zip
 
+# Qwen model file — downloaded on first run, never committed
+*.gguf
+qwen-model/
+
+# Kokoro voice model file — downloaded on first run, never committed
+*.onnx
+kokoro/
+
 # Widget Preview related
 .widget_preview/
 
@@ -61,3 +69,9 @@ android/key.properties
 **/__pycache__/
 windows/flutter/ephemeral/
 android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+tools/livekit_trial/.env
+!tools/oak_usb_bridge/models/*.onnx
+
+# Generated at Android build time (ORT 1.28.0 native libs,
+# extracted by extractOnnxRuntimeJniLibs in app/build.gradle.kts)
+android/app/src/main/jniLibs/*/libonnxruntime.so

@@ -22,6 +22,7 @@ localhost by default. It never opens a listening socket and never
 talks back to the ball.
 
 Usage:
+  python3 fetch_serial_bridge.py --port auto            # find board, survive replug
   python3 fetch_serial_bridge.py --port COM8            # Windows bench
   python3 fetch_serial_bridge.py --port /dev/ttyUSB0   # Linux bench
   python3 fetch_serial_bridge.py --file sample.txt --dry-run
@@ -126,33 +127,99 @@ def run_file(path, send, stats, verbose):
     return stats
 
 
+# USB-serial chips the Fetch bench boards use: CH343 (ESP32-S3
+# board, VID 1A86 PID 55D3), CH340 (1A86:7523), CP210x (10C4:EA60).
+_FETCH_USB_IDS = {(0x1A86, 0x55D3), (0x1A86, 0x7523), (0x10C4, 0xEA60)}
+
+
+def find_fetch_ports():
+    """All COM/tty ports whose USB VID:PID matches a Fetch bench
+    board. Used by --port auto so plug-in needs no port hunting
+    and a COM-number change after replug heals itself. Raises
+    RuntimeError with the install hint when pyserial is missing
+    (waiting forever would mask a broken install as "no board")."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        raise RuntimeError(
+            "pyserial is not installed — run: pip install pyserial"
+        )
+    try:
+        ports = list_ports.comports()
+    except Exception as exc:
+        print(f"port scan failed: {exc}", file=sys.stderr, flush=True)
+        return []
+    return [p.device for p in ports if (p.vid, p.pid) in _FETCH_USB_IDS]
+
+
 def run_serial(port, baud, send, stats, verbose):
-    ser = open_serial(port, baud)
-    print(f"Listening on {port} @ {baud} — Ctrl-C to stop.", flush=True)
+    """Read forever, reopening after unplug/replug.
+
+    The old loop caught read errors and retried readline() on the
+    SAME dead handle forever, so one unplug killed the bridge
+    until someone restarted it by hand (Dec 16: Fetch plugged
+    back in, nothing came up). Now a read error closes the port
+    and the outer loop reopens it — with --port auto it re-finds
+    the board even if Windows renumbered the COM port. Waiting
+    for the board is a normal state, printed once per wait.
+    """
     try:
         while True:
+            candidates = find_fetch_ports() if port == "auto" else [port]
+            if not candidates:
+                print("Waiting for Fetch board (no CH343/CH340/CP210 "
+                      "port present)…", flush=True)
+                while not candidates:
+                    time.sleep(2)
+                    candidates = find_fetch_ports()
+            # Rotate through candidates across reopen cycles: on a
+            # bench with another ESP board on the same USB-serial
+            # chip, locking onto the first match forever would hold
+            # the wrong board and forward nothing.
+            actual = candidates[stats.get("_auto_idx", 0) % len(candidates)]
             try:
-                raw = ser.readline()
-            except Exception as exc:  # serial error: report, keep going
-                print(f"serial read error: {exc}", file=sys.stderr,
-                      flush=True)
-                time.sleep(0.5)
+                ser = open_serial(actual, baud)
+            except Exception as exc:
+                print(f"open {actual} failed: {exc} — retrying",
+                      file=sys.stderr, flush=True)
+                time.sleep(2)
                 continue
-            if not raw:
-                continue
+            print(f"Listening on {actual} @ {baud} — Ctrl-C to stop.",
+                  flush=True)
+            last_data = time.monotonic()
             try:
-                line = raw.decode("utf-8", errors="replace")
-            except Exception:
-                stats["skipped"] += 1
-                continue
-            handle_line(line, send, stats, verbose)
+                while True:
+                    raw = ser.readline()
+                    if not raw:
+                        # Auto mode no-data watchdog: a silent port
+                        # is probably the wrong board — move on to
+                        # the next candidate instead of holding it.
+                        if (port == "auto" and len(candidates) > 1
+                                and time.monotonic() - last_data > 15):
+                            stats["_auto_idx"] = \
+                                stats.get("_auto_idx", 0) + 1
+                            print(f"no data on {actual} for 15s — "
+                                  "trying next candidate", flush=True)
+                            break
+                        continue
+                    last_data = time.monotonic()
+                    try:
+                        line = raw.decode("utf-8", errors="replace")
+                    except Exception:
+                        stats["skipped"] += 1
+                        continue
+                    handle_line(line, send, stats, verbose)
+            except Exception as exc:  # unplug / USB reset
+                print(f"serial read error: {exc} — reopening",
+                      file=sys.stderr, flush=True)
+            finally:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            time.sleep(1)
     except KeyboardInterrupt:
         pass
-    finally:
-        try:
-            ser.close()
-        except Exception:
-            pass
     return stats
 
 
@@ -160,7 +227,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Forward the Fetch ball's serial JSON to Outride "
                     "over UDP 49160 (bench bridge, no LoRa yet).")
-    ap.add_argument("--port", help="serial port, e.g. COM8 or /dev/ttyUSB0")
+    ap.add_argument("--port", help="serial port, e.g. COM8, /dev/ttyUSB0, "
+                    "or auto (find the Fetch board by USB id, "
+                    "reopen after unplug/replug)")
     ap.add_argument("--baud", type=int, default=DEFAULT_BAUD)
     ap.add_argument("--host", default=DEFAULT_HOST,
                     help="UDP destination (default: 127.0.0.1)")

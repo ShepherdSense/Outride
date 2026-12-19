@@ -110,7 +110,7 @@ void main() {
     expect(find.textContaining('EACH RADIO IS POLLED INDEPENDENTLY'),
         findsNothing);
     expect(
-        find.textContaining('DOWNLOAD A MAP BEFORE YOU LEAVE WI-FI'),
+        find.textContaining('AUTO-DOWNLOADS (USGS SATELLITE'),
         findsNothing);
 
     await tester.tap(find.text('SETTINGS HELP'));
@@ -121,7 +121,7 @@ void main() {
     expect(find.textContaining('EACH RADIO IS POLLED INDEPENDENTLY'),
         findsOneWidget);
     expect(
-        find.textContaining('DOWNLOAD A MAP BEFORE YOU LEAVE WI-FI'),
+        find.textContaining('AUTO-DOWNLOADS (USGS SATELLITE'),
         findsOneWidget);
     expect(
         find.textContaining(
@@ -226,7 +226,7 @@ void main() {
       'Fetch voice alerts',
       'Phone-only tier',
       'Device signature library',
-      'Offline map packs',
+      'Offline map — MapLibre',
       'Record & replay',
       'Emit CoT tracks',
       'Listen for emitter tracks',

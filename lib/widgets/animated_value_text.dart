@@ -18,11 +18,13 @@ class AnimatedValueText extends StatelessWidget {
     required this.value,
     this.style,
     this.textAlign,
+    this.overflow,
   });
 
   final String value;
   final TextStyle? style;
   final TextAlign? textAlign;
+  final TextOverflow? overflow;
 
   @override
   Widget build(BuildContext context) {
@@ -39,6 +41,7 @@ class AnimatedValueText extends StatelessWidget {
         key: ValueKey(value),
         style: style,
         textAlign: textAlign,
+        overflow: overflow,
       ),
     );
   }

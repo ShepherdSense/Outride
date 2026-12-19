@@ -20,6 +20,7 @@ library;
 
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -68,6 +69,11 @@ Future<void> _pumpPicture(
   required Size size,
   required bool simulated,
 }) async {
+  // Desktop widths are the Windows hub: whole-screen map with
+  // floating glass tiles (Dec 18), no PERIMETER STATUS banner.
+  // Pin Windows so the hub gate engages (test default is Android).
+  debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+  addTearDown(() => debugDefaultTargetPlatformOverride = null);
   SharedPreferences.setMockInitialValues({
     'rf_sentry_zmeta_v1': jsonEncode({'simulatedMode': simulated}),
   });
@@ -126,28 +132,41 @@ void main() {
       _expectPillInBounds(tester, const Size(2560, 1440));
     });
 
-    testWidgets('1280x800 Picture screen: banner pill in bounds',
+    testWidgets('1280x800 Picture screen: glass tiles + pill in bounds',
         (tester) async {
       await _pumpPicture(tester,
           size: const Size(1280, 800), simulated: true);
       expect(tester.takeException(), isNull);
-      expect(find.text('PERIMETER STATUS'), findsOneWidget);
-      expect(find.text('SIM'), findsOneWidget);
-      final rect = tester.getRect(find.text('SIM'));
+      // Windows whole-screen map: status lives on the glass stack,
+      // the mode pill stays in the top bar.
+      expect(find.text('PERIMETER STATUS'), findsNothing);
+      expect(find.text('DRIVERS & LINKS'), findsOneWidget);
+      expect(find.text('ALERT'), findsOneWidget);
+      expect(find.text('SIMULATED'), findsOneWidget);
+      final rect = tester.getRect(find.text('SIMULATED'));
       expect(rect.right, lessThanOrEqualTo(1280),
-          reason: 'banner pill must not be cut at the right edge');
+          reason: 'pill must not be cut at the right edge');
+      final tile = tester.getRect(find.text('DRIVERS & LINKS'));
+      expect(tile.right, lessThanOrEqualTo(1280),
+          reason: 'glass stack must not clip at the right edge');
+      debugDefaultTargetPlatformOverride = null;
     });
 
-    testWidgets('1920x1080 Picture screen, live: banner pill in bounds',
+    testWidgets('1920x1080 Picture screen, live: glass tiles + pill',
         (tester) async {
       await _pumpPicture(tester,
           size: const Size(1920, 1080), simulated: false);
       expect(tester.takeException(), isNull);
-      expect(find.text('PERIMETER STATUS'), findsOneWidget);
+      expect(find.text('PERIMETER STATUS'), findsNothing);
+      expect(find.text('DRIVERS & LINKS'), findsOneWidget);
       expect(find.text('LIVE'), findsWidgets);
       final rect = tester.getRect(find.text('LIVE').first);
       expect(rect.right, lessThanOrEqualTo(1920),
-          reason: 'banner pill must not be cut at the right edge');
+          reason: 'pill must not be cut at the right edge');
+      final tile = tester.getRect(find.text('DRIVERS & LINKS'));
+      expect(tile.right, lessThanOrEqualTo(1920),
+          reason: 'glass stack must not clip at the right edge');
+      debugDefaultTargetPlatformOverride = null;
     });
   });
 }

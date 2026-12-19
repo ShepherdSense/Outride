@@ -29,10 +29,15 @@ void main() {
       MaterialApp(home: Scaffold(body: TrackingScreen(state: state))),
     );
     await tester.pump();
+    // Go simulated the way the app does — the async prefs load
+    // races the first frame and LIVE renders RESET LAYOUT too.
+    state.applySettings(AppSettings(simulatedMode: true));
+    await tester.pump();
     // A RenderFlex overflow would surface here as a framework error.
     expect(tester.takeException(), isNull);
     expect(find.text('FIELD MAP'), findsOneWidget);
-    expect(find.textContaining('LAYOUT'), findsOneWidget);
+    expect(find.text('SIMULATED LAYOUT'), findsOneWidget);
+    expect(find.text('RESET LAYOUT'), findsNothing);
     // All four layer toggles present with their default labels.
     for (final label in
         ['SHADOW ON', 'RTI ON', 'HEALTH OFF', 'SENSORS ON']) {

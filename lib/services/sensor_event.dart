@@ -2,23 +2,29 @@
 ///
 /// [SensorProtocol] parses the wire (UART text / UDP 49160 JSON) into
 /// the plain models ([SensorObservation], [CsiObservation],
-/// [WindObservation]). This file is the TYPED event layer on top of
-/// it: one `@freezed` sealed union — [SensorEvent] — whose eight
-/// variants are the eight `obs` verbs the bus understands, plus
+/// [WindObservation], [VoxlPoseObservation], [VoxlStatusObservation]).
+/// This file is the TYPED event layer on top of it: one `@freezed`
+/// sealed union — [SensorEvent] — whose eleven variants are the
+/// eleven `obs` verbs the bus understands, plus
 /// [SensorEventParseResult], the three-way outcome of parsing one
 /// datagram (ok / malformed / ignored).
 ///
 /// The wire format is UNCHANGED: [SensorEvent.toUdpJson] delegates to
-/// [SensorProtocol.toUdpJson] for the six [SensorObservation]
-/// variants (byte-identical output), and the CSI/WIND encoders emit
-/// exactly the keys their parsers accept (proven by round-trip).
-/// Two round-trip edges: a CSI datagram omitting `wind_gated` gains
-/// the fail-safe default `true` on first encode (idempotent
-/// thereafter), and lat/lon `(0,0)` is dropped by the parsers
-/// (pre-existing). [SensorEvent.parseEvent] is the single typed entry
-/// point for one UDP datagram; the legacy parse methods and their
-/// [SensorParseResult]/[CsiParseResult]/[WindParseResult] return types
-/// are untouched (fleet_service still uses `parseUdpJson` directly).
+/// [SensorProtocol.toUdpJson] for the seven [SensorObservation]
+/// variants (byte-identical output), and the CSI/WIND/POSE/STATUS
+/// encoders emit exactly the keys their parsers accept (proven by
+/// round-trip). Three round-trip edges: a CSI datagram omitting
+/// `wind_gated` gains the fail-safe default `true` on first encode
+/// (idempotent thereafter), and lat/lon `(0,0)` is dropped by the
+/// parsers (pre-existing); a POSE datagram omitting `quality` gains
+/// the fail-safe default `0.0` on first encode (idempotent
+/// thereafter), and a DETECT datagram's `bearing_rel_deg` / `cam`
+/// are UDP-only (the UART form drops them — see sensor_protocol).
+/// [SensorEvent.parseEvent] is the single typed entry point for one
+/// UDP datagram; the legacy parse methods and their
+/// [SensorParseResult]/[CsiParseResult]/[WindParseResult]/
+/// [VoxlPoseParseResult]/[VoxlStatusParseResult] return types are
+/// untouched (fleet_service still uses `parseUdpJson` directly).
 ///
 /// Deliberately NOT converted here:
 /// - [SensorObservation] itself: consumed by the corroboration
@@ -57,8 +63,14 @@ sealed class SensorEvent with _$SensorEvent {
       SensorEnergyEvent;
   const factory SensorEvent.motion(SensorObservation observation) =
       SensorMotionEvent;
+  const factory SensorEvent.detect(SensorObservation observation) =
+      SensorDetectEvent;
   const factory SensorEvent.csi(CsiObservation observation) = SensorCsiEvent;
   const factory SensorEvent.wind(WindObservation observation) = SensorWindEvent;
+  const factory SensorEvent.voxlPose(VoxlPoseObservation observation) =
+      SensorVoxlPoseEvent;
+  const factory SensorEvent.voxlStatus(VoxlStatusObservation observation) =
+      SensorVoxlStatusEvent;
 
   const SensorEvent._();
 
@@ -77,6 +89,8 @@ sealed class SensorEvent with _$SensorEvent {
         return SensorEvent.energy(o);
       case SensorObsType.motion:
         return SensorEvent.motion(o);
+      case SensorObsType.detect:
+        return SensorEvent.detect(o);
     }
   }
 
@@ -114,6 +128,25 @@ sealed class SensorEvent with _$SensorEvent {
       }
       return SensorEventParseResult.ok(SensorEvent.wind(o));
     }
+    if (obs == 'POSE') {
+      final r = SensorProtocol.parseVoxlPoseUdpJson(j, receivedAt: receivedAt);
+      final o = r.observation;
+      if (o == null) {
+        return SensorEventParseResult.malformed(
+            r.warning ?? 'unparseable POSE sensor_obs JSON');
+      }
+      return SensorEventParseResult.ok(SensorEvent.voxlPose(o));
+    }
+    if (obs == 'VOXL_STATUS') {
+      final r =
+          SensorProtocol.parseVoxlStatusUdpJson(j, receivedAt: receivedAt);
+      final o = r.observation;
+      if (o == null) {
+        return SensorEventParseResult.malformed(
+            r.warning ?? 'unparseable VOXL_STATUS sensor_obs JSON');
+      }
+      return SensorEventParseResult.ok(SensorEvent.voxlStatus(o));
+    }
     if (!SensorProtocol.isKnownVerb(obs)) {
       return const SensorEventParseResult.ignored();
     }
@@ -127,9 +160,10 @@ sealed class SensorEvent with _$SensorEvent {
   }
 
   /// Serialize back to the UDP 49160 JSON form. Byte-identical to
-  /// [SensorProtocol.toUdpJson] for the six observation variants;
-  /// CSI/WIND emit exactly the keys their parsers accept (same key
-  /// set, same omission of absent optionals, same `t` seconds).
+  /// [SensorProtocol.toUdpJson] for the seven observation variants;
+  /// CSI/WIND/POSE/STATUS emit exactly the keys their parsers accept
+  /// (same key set, same omission of absent optionals, same `t`
+  /// seconds).
   Map<String, dynamic> toUdpJson() => when(
         range: SensorProtocol.toUdpJson,
         bearing: SensorProtocol.toUdpJson,
@@ -137,8 +171,11 @@ sealed class SensorEvent with _$SensorEvent {
         binary: SensorProtocol.toUdpJson,
         energy: SensorProtocol.toUdpJson,
         motion: SensorProtocol.toUdpJson,
+        detect: SensorProtocol.toUdpJson,
         csi: _csiToJson,
         wind: _windToJson,
+        voxlPose: _voxlPoseToJson,
+        voxlStatus: _voxlStatusToJson,
       );
 
   static Map<String, dynamic> _csiToJson(CsiObservation o) {
@@ -174,6 +211,41 @@ sealed class SensorEvent with _$SensorEvent {
       j['lat'] = o.sensorLat;
       j['lon'] = o.sensorLon;
     }
+    return j;
+  }
+
+  static Map<String, dynamic> _voxlPoseToJson(VoxlPoseObservation o) {
+    final j = <String, dynamic>{
+      'type': 'sensor_obs',
+      'obs': 'POSE',
+      'sensor': o.sensorId,
+      'x_m': o.xM,
+      'y_m': o.yM,
+      'z_m': o.zM,
+      'quality': o.quality,
+      'state': o.state.name.toUpperCase(),
+      't': o.timestamp.toUtc().millisecondsSinceEpoch / 1000.0,
+    };
+    if (o.headingDeg != null) j['heading_deg'] = o.headingDeg;
+    if (o.speedMps != null) j['speed_mps'] = o.speedMps;
+    if (o.sensorLat != null && o.sensorLon != null) {
+      j['lat'] = o.sensorLat;
+      j['lon'] = o.sensorLon;
+    }
+    return j;
+  }
+
+  static Map<String, dynamic> _voxlStatusToJson(VoxlStatusObservation o) {
+    final j = <String, dynamic>{
+      'type': 'sensor_obs',
+      'obs': 'VOXL_STATUS',
+      'sensor': o.sensorId,
+      'cameras': o.cameras,
+      'tflite_running': o.tfliteRunning,
+      't': o.timestamp.toUtc().millisecondsSinceEpoch / 1000.0,
+    };
+    if (o.model != null) j['model'] = o.model;
+    if (o.sdk != null) j['sdk'] = o.sdk;
     return j;
   }
 }
