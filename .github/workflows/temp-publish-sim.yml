@@ -1,0 +1,97 @@
+name: Temporary publish Outride sim
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Download temporary release zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download temp-sim-2026-12-18 --pattern 'outride-sim.zip' --dir /tmp/sim-upload
+      - name: Replace sim folders from zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          import pathlib
+          import re
+          import shutil
+          import zipfile
+
+          zip_path = pathlib.Path('/tmp/sim-upload/outride-sim.zip')
+          extract_root = pathlib.Path('/tmp/sim-extract')
+          if extract_root.exists():
+              shutil.rmtree(extract_root)
+          extract_root.mkdir(parents=True)
+          with zipfile.ZipFile(zip_path) as archive:
+              archive.extractall(extract_root)
+              names = archive.namelist()
+          print('zip entries:', len(names))
+          print('\n'.join(names[:80]))
+
+          def find_source(candidates):
+              for candidate in candidates:
+                  path = extract_root / candidate
+                  if (path / 'index.html').is_file():
+                      return path
+              return None
+
+          sim_source = find_source(['sim', 'docs/sim', 'outride-sim/sim'])
+          android_source = find_source(['sim-android', 'docs/sim-android', 'outride-sim/sim-android'])
+          if sim_source is None or android_source is None:
+              # Fallback: locate index.html files and print their parents.
+              indexes = sorted(str(path.parent.relative_to(extract_root)) for path in extract_root.rglob('index.html'))
+              print('index.html parents:', indexes)
+              raise SystemExit('Could not locate sim and/or sim-android folders with index.html in zip')
+
+          def install(source, dest_name, base_href):
+              dest = pathlib.Path('docs') / dest_name
+              if dest.exists():
+                  shutil.rmtree(dest)
+              shutil.copytree(source, dest)
+              index = dest / 'index.html'
+              html = index.read_text(encoding='utf-8')
+              new_html, count = re.subn(r'<base href="[^"]*"\s*/?>', f'<base href="{base_href}">', html, count=1)
+              if count == 0:
+                  print(f'{dest_name}: no <base href> found to replace')
+              else:
+                  index.write_text(new_html, encoding='utf-8')
+                  print(f'{dest_name}: base href set to {base_href}')
+              version_file = dest / 'version.json'
+              print(dest_name, 'version.json:', version_file.read_text().strip() if version_file.is_file() else '(missing)')
+              print(dest_name, 'index size:', index.stat().st_size)
+              if dest_name == 'sim-android' and index.stat().st_size < 20000:
+                  print('sim-android index.html preview:')
+                  print(index.read_text(encoding='utf-8')[:4000])
+
+          install(sim_source, 'sim', '/Outride/sim/')
+          install(android_source, 'sim-android', '/Outride/sim-android/')
+          PY
+      - name: Commit published sim folders
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add docs/sim docs/sim-android
+          if git diff --cached --quiet; then
+            echo 'No changes to publish.'
+            exit 0
+          fi
+          VERSION="$(python3 -c "import json,pathlib; p=pathlib.Path('docs/sim/version.json'); print(json.loads(p.read_text()).get('version','') if p.is_file() else '')" 2>/dev/null || true)"
+          if [ -n "$VERSION" ]; then
+            MSG="Publish Outride sim $VERSION to docs/sim and docs/sim-android"
+          else
+            MSG='Publish Outride sim to docs/sim and docs/sim-android'
+          fi
+          git commit -m "$MSG"
+          git push origin HEAD:main
