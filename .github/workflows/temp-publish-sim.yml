@@ -56,6 +56,11 @@ jobs:
               sys.exit(1)
           print('sim source:', sim_src)
           print('sim-android source:', android_src)
+          android_index = android_src / 'index.html'
+          if android_index.stat().st_size < 20000:
+              print('--- sim-android/index.html ---')
+              print(android_index.read_text(encoding='utf-8', errors='replace'))
+              print('--- end sim-android/index.html ---')
           def install(src, dest_name, base):
               dest = pathlib.Path('docs') / dest_name
               if dest.exists():
@@ -64,15 +69,20 @@ jobs:
               index = dest / 'index.html'
               html = index.read_text(encoding='utf-8', errors='replace')
               new_html, count = re.subn(r'<base\s+href="[^"]*"\s*/?>', f'<base href="{base}">', html, count=1)
-              if count == 0:
-                  new_html = re.sub(r'(<head[^>]*>)', r'\1\n  <base href="' + base + '">', html, count=1)
-              index.write_text(new_html, encoding='utf-8')
-              if not ((dest / 'main.dart.js').is_file() or (dest / 'flutter_bootstrap.js').is_file()):
+              if count:
+                  index.write_text(new_html, encoding='utf-8')
+              else:
+                  new_html = html
+              if dest_name == 'sim' and not ((dest / 'main.dart.js').is_file() or (dest / 'flutter_bootstrap.js').is_file()):
                   print(f'ERROR: {dest} has no main.dart.js or flutter_bootstrap.js', file=sys.stderr)
+                  sys.exit(1)
+              if not index.is_file() or index.stat().st_size == 0:
+                  print(f'ERROR: {index} missing or empty', file=sys.stderr)
                   sys.exit(1)
               version_file = dest / 'version.json'
               print(dest_name, 'version.json:', version_file.read_text().strip() if version_file.is_file() else '(none)')
-              print(dest_name, 'base:', re.search(r'<base[^>]*>', new_html).group(0))
+              base_match = re.search(r'<base[^>]*>', new_html)
+              print(dest_name, 'base:', base_match.group(0) if base_match else '(none)')
               installed = [p for p in dest.rglob('*') if p.is_file()]
               print(dest_name, 'files:', len(installed), 'bytes:', sum(p.stat().st_size for p in installed))
           install(sim_src, 'sim', '/Outride/sim/')
